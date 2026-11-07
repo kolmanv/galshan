@@ -1,0 +1,17 @@
+[Unit]
+Description=galshan: browser API for AI assistants (no AI inside)
+After=network-online.target nftables.service
+Wants=network-online.target
+Requires=nftables.service
+
+[Service]
+User=galshan
+ExecStart=/opt/galshan/bin/galshan-api serve
+Restart=on-failure
+RestartSec=5
+# the browsers it starts run in this cgroup: a runaway page is stopped here, not by the kernel's OOM killer
+MemoryHigh=1100M
+MemoryMax=1300M
+
+[Install]
+WantedBy=multi-user.target

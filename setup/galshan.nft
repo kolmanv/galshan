@@ -1,0 +1,9 @@
+# Browser users (primary group galshan-browsers) may reach the public internet only: never this machine, the local
+# network, link-local or multicast addresses. A second layer under the container firewall; galshan-browse checks too.
+table inet galshan {
+  chain output {
+    type filter hook output priority 0; policy accept;
+    meta skgid "galshan-browsers" ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 } counter reject
+    meta skgid "galshan-browsers" ip6 daddr { ::1, ::ffff:0:0/96, fc00::/7, fe80::/10, ff00::/8 } counter reject
+  }
+}

@@ -1,0 +1,336 @@
+#!/usr/bin/env python3
+"""galshan: a browser for AI assistants, with no AI inside. The assistants ask for a page; galshan opens it in a
+fresh headless browser under a separate Linux user, returns what the page shows, and closes the browser again.
+
+  galshan-api serve                    run the API and the Telegram bot (galshan.service)
+  galshan-api token <name> [sites]     print a new key for a caller; only its hash is stored (sites: comma-separated,
+                                       default "public")
+
+API (every call except /health needs "Authorization: Bearer <key>"):
+  POST /browse  {"url": "https://...", "site": "public", "json": false}  -> url, status, title, text, links (+ json)
+  GET  /health                                                          -> {"ok": true, "stopped": false}
+
+Rules it enforces, whatever the caller asks:
+- Read-only: the browser blocks every request that isn't GET or HEAD. Only public http(s) addresses.
+- Each site runs as its own Linux user, galshan-<site> ("galshan-public" for public pages, with no logins at all).
+- Leak guard: for GUARD_MINUTES after a caller read a protected site (any site but "public"), its public pages need
+  the owner's Allow on Telegram, so what it read can't be carried off in a web address.
+- The owner's Telegram bot (no AI): Allow/Deny buttons, alerts, a daily summary, /status /log /stop /start. It never
+  shows page text, full addresses or tappable links: only site names and host names.
+
+Settings: /etc/galshan/galshan.env (KEY=value lines) or the environment: LISTEN (default 0.0.0.0:8790), CALLERS
+(/etc/galshan/callers: "<name> <sha256 of key> <sites>" lines), TELEGRAM_ENV (/etc/galshan/telegram.env with
+TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID), STATE (/var/lib/galshan), LOG (/var/log/galshan/requests.log),
+GUARD_MINUTES (30), MAX_BROWSERS (2), DAILY_AT (21:00), BROWSE (/opt/galshan/bin/galshan-browse).
+"""
+import collections
+import hashlib
+import hmac
+import html
+import json
+import os
+import re
+import secrets
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+def settings():
+    s = {"LISTEN": "0.0.0.0:8790", "CALLERS": "/etc/galshan/callers", "TELEGRAM_ENV": "/etc/galshan/telegram.env",
+         "STATE": "/var/lib/galshan", "LOG": "/var/log/galshan/requests.log", "GUARD_MINUTES": "30",
+         "MAX_BROWSERS": "2", "DAILY_AT": "21:00", "BROWSE": "/opt/galshan/bin/galshan-browse"}
+    for path in ("/etc/galshan/galshan.env",):
+        if os.path.exists(path):
+            for line in open(path):
+                if "=" in line and not line.lstrip().startswith("#"):
+                    k, v = line.strip().split("=", 1)
+                    s[k] = v.strip().strip('"')
+    s.update({k: v for k, v in os.environ.items() if k in s})
+    return s
+
+
+S = settings()
+SITE_RE = re.compile(r"^[a-z0-9-]{1,20}$")
+NAME_RE = re.compile(r"^[a-z0-9-]{1,30}$")
+BROWSERS = threading.BoundedSemaphore(int(S["MAX_BROWSERS"]))
+GUARD = int(S["GUARD_MINUTES"]) * 60
+STOPPED = os.path.join(S["STATE"], "stopped")
+guard_until = {}                    # caller -> time its public pages need the owner's Allow until
+guard_site = {}                     # caller -> the protected site it read
+pending = {}                        # request id -> {"event", "allowed", "caller", "host"}
+recent = collections.deque(maxlen=200)
+lock = threading.Lock()
+
+
+# ---- callers -------------------------------------------------------------------------------------------------
+
+def caller_of(header):
+    key = header[7:].strip() if header.startswith("Bearer ") else ""
+    if not key or not os.path.exists(S["CALLERS"]):
+        return None, None
+    digest = hashlib.sha256(key.encode()).hexdigest()
+    for line in open(S["CALLERS"]):
+        parts = line.split()
+        if len(parts) >= 2 and hmac.compare_digest(parts[1], digest):
+            return parts[0], set((parts[2] if len(parts) > 2 else "public").split(","))
+    return None, None
+
+
+def new_token(name, sites):
+    if not NAME_RE.match(name) or not all(SITE_RE.match(x) for x in sites.split(",")):
+        sys.exit("name: a-z 0-9 -; sites: comma-separated site names")
+    key = secrets.token_urlsafe(32)
+    fd = os.open(S["CALLERS"], os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o640)
+    with os.fdopen(fd, "a") as f:
+        f.write(f"{name} {hashlib.sha256(key.encode()).hexdigest()} {sites}\n")
+    print(key)
+
+
+# ---- Telegram (the owner's own bot: no AI, only fixed messages) ---------------------------------------------------
+
+def tg_conf():
+    c = {}
+    if os.path.exists(S["TELEGRAM_ENV"]):
+        for line in open(S["TELEGRAM_ENV"]):
+            if "=" in line and not line.lstrip().startswith("#"):
+                k, v = line.strip().split("=", 1)
+                c[k] = v.strip().strip('"')
+    return c.get("TELEGRAM_BOT_TOKEN"), c.get("TELEGRAM_CHAT_ID")
+
+
+def tg(method, **params):
+    token, _ = tg_conf()
+    if not token:
+        return None
+    data = urllib.parse.urlencode({k: json.dumps(v) if isinstance(v, (dict, list)) else v
+                                   for k, v in params.items()}).encode()
+    try:
+        with urllib.request.urlopen(f"https://api.telegram.org/bot{token}/{method}", data, timeout=70) as r:
+            return json.load(r).get("result")
+    except Exception as e:  # noqa: BLE001 - the bot must never take the API down
+        print(f"telegram {method}: {type(e).__name__}", file=sys.stderr)
+        return None
+
+
+def say(text, buttons=None):
+    """A fixed message to the owner. Host names go in <code>, so Telegram doesn't turn them into links."""
+    _, chat = tg_conf()
+    if not chat:
+        return None
+    extra = {"reply_markup": {"inline_keyboard": [buttons]}} if buttons else {}
+    return tg("sendMessage", chat_id=chat, text=text, parse_mode="HTML", disable_web_page_preview="true", **extra)
+
+
+def code(s):
+    return f"<code>{html.escape(s)}</code>"
+
+
+def ask_owner(caller, host, site):
+    """Leak guard: ask the owner on Telegram; wait up to 2 minutes; no answer means no."""
+    rid = secrets.token_hex(6)
+    ev = threading.Event()
+    with lock:
+        pending[rid] = {"event": ev, "allowed": False, "caller": caller, "host": host}
+    msg = say(f"🔐 {code(caller)} read {code(site)} {int((time.time() - (guard_until[caller] - GUARD)) / 60)} min ago "
+              f"and now wants a public page on {code(host)}.\nAllow this one page?",
+              [{"text": "Allow", "callback_data": f"a:{rid}"}, {"text": "Deny", "callback_data": f"d:{rid}"}])
+    ev.wait(120)
+    with lock:
+        allowed = pending.pop(rid)["allowed"]
+    if msg and not allowed and not ev.is_set():
+        tg("editMessageText", chat_id=msg["chat"]["id"], message_id=msg["message_id"],
+           text=f"⌛ No answer: {caller}'s page on {host} was not opened.")
+    return allowed
+
+
+def status_text():
+    now = time.time()
+    day = [r for r in recent if r["t"] > now - 86400]
+    lines = [("⏸ Stopped: nothing is opened until /start." if os.path.exists(STOPPED) else "▶️ Running."),
+             f"Last 24 h: {len(day)} pages, {sum(r['status'] != 'ok' for r in day)} not opened."]
+    for c, until in guard_until.items():
+        if until > now:
+            lines.append(f"Leak guard on for {code(c)} until {time.strftime('%H:%M', time.localtime(until))}.")
+    return "\n".join(lines)
+
+
+def log_text():
+    rows = list(recent)[-10:]
+    if not rows:
+        return "Nothing opened yet."
+    return "\n".join(f"{time.strftime('%d.%m %H:%M', time.localtime(r['t']))} {code(r['caller'])} {r['site']} "
+                     f"{code(r['host'])} {r['status']}" for r in rows)
+
+
+def bot_loop():
+    offset = 0
+    while True:
+        token, chat = tg_conf()
+        if not token or not chat:
+            time.sleep(60)
+            continue
+        updates = tg("getUpdates", offset=offset, timeout=50, allowed_updates=["message", "callback_query"]) or []
+        if not updates:
+            time.sleep(1)
+        for u in updates:
+            offset = u["update_id"] + 1
+            cb, m = u.get("callback_query"), u.get("message")
+            if cb and str(cb.get("message", {}).get("chat", {}).get("id")) == chat:
+                kind, _, rid = (cb.get("data") or "").partition(":")
+                with lock:
+                    p = pending.get(rid)
+                    if p:
+                        p["allowed"] = kind == "a"
+                        p["event"].set()
+                tg("answerCallbackQuery", callback_query_id=cb["id"])
+                if p:
+                    tg("editMessageText", chat_id=chat, message_id=cb["message"]["message_id"], parse_mode="HTML",
+                       text=f"{'✅ Allowed' if kind == 'a' else '⛔ Denied'}: {code(p['caller'])} on {code(p['host'])}.")
+            elif m and str(m.get("chat", {}).get("id")) == chat:
+                cmd = (m.get("text") or "").split()[0:1]
+                cmd = cmd[0].split("@")[0] if cmd else ""
+                if cmd == "/stop":
+                    open(STOPPED, "w").close()
+                    say("⏸ Stopped. The assistants get \"stopped by the owner\" until /start.")
+                elif cmd == "/start":
+                    if os.path.exists(STOPPED):
+                        os.remove(STOPPED)
+                    say("▶️ Running.")
+                elif cmd == "/status":
+                    say(status_text())
+                elif cmd == "/log":
+                    say(log_text())
+                else:
+                    say("galshan: /status, /log (last 10 pages), /stop (open nothing), /start")
+
+
+def daily_loop():
+    sent = ""
+    while True:
+        today = time.strftime("%Y-%m-%d")
+        if time.strftime("%H:%M") >= S["DAILY_AT"] and sent != today:
+            day = [r for r in recent if r["t"] > time.time() - 86400]
+            if day:
+                by = collections.Counter(f"{r['caller']}/{r['site']}" for r in day)
+                hosts = collections.Counter(r["host"] for r in day).most_common(5)
+                say(f"galshan today: {len(day)} pages ({', '.join(f'{code(k)} {v}' for k, v in by.items())}); "
+                    f"{sum(r['status'] != 'ok' for r in day)} not opened.\nMost: "
+                    + ", ".join(f"{code(h)} {n}" for h, n in hosts))
+            sent = today
+        time.sleep(60)
+
+
+# ---- browsing ----------------------------------------------------------------------------------------------------
+
+def record(caller, site, host, status, started, size=0):
+    r = {"t": time.time(), "caller": caller, "site": site, "host": host, "status": status,
+         "ms": int((time.time() - started) * 1000), "bytes": size}
+    with lock:
+        recent.append(r)
+        with open(S["LOG"], "a") as f:
+            f.write(json.dumps(r) + "\n")
+
+
+def browse(caller, sites, req):
+    started = time.time()
+    url, site = str(req.get("url") or "").strip(), str(req.get("site") or "public")
+    u = urllib.parse.urlsplit(url)
+    host = (u.hostname or "?")[:100]
+    if os.path.exists(STOPPED):
+        record(caller, site, host, "stopped", started)
+        return 503, {"error": "galshan is stopped by the owner"}
+    if u.scheme not in ("http", "https") or not u.hostname or len(url) > 4000:
+        return 400, {"error": "give a full http(s) address"}
+    if not SITE_RE.match(site) or site not in sites:
+        record(caller, site, host, "no-site", started)
+        return 403, {"error": f"you may use only: {', '.join(sorted(sites))}"}
+    if site == "public" and guard_until.get(caller, 0) > time.time():
+        if not ask_owner(caller, host, guard_site.get(caller, "?")):
+            record(caller, site, host, "denied", started)
+            return 403, {"error": "the owner didn't allow a public page right after a protected read"}
+    if not BROWSERS.acquire(timeout=60):
+        record(caller, site, host, "busy", started)
+        return 503, {"error": "galshan is busy; try again in a minute"}
+    try:
+        r = subprocess.run(["sudo", "-n", "-u", f"galshan-{site}", S["BROWSE"]],
+                           input=json.dumps({"url": url, "json": bool(req.get("json"))}).encode(),
+                           capture_output=True, timeout=100)
+    except subprocess.TimeoutExpired:
+        record(caller, site, host, "timeout", started)
+        return 504, {"error": "the page took too long"}
+    finally:
+        BROWSERS.release()
+    try:
+        out = json.loads(r.stdout.decode().strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        record(caller, site, host, "failed", started)
+        print(f"browse failed: {r.stderr.decode(errors='replace')[-500:]}", file=sys.stderr)
+        return 502, {"error": "the browser failed"}
+    if "error" in out:
+        record(caller, site, host, "error", started)
+        return 422, out
+    if site != "public":
+        guard_until[caller], guard_site[caller] = time.time() + GUARD, site
+    record(caller, site, host, "ok", started, len(out.get("text", "")))
+    return 200, out
+
+
+class Handler(BaseHTTPRequestHandler):
+    def answer(self, code_, body):
+        data = json.dumps(body, ensure_ascii=False).encode()
+        self.send_response(code_)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        if self.path == "/health":
+            return self.answer(200, {"ok": True, "stopped": os.path.exists(STOPPED)})
+        self.answer(404, {"error": "not found"})
+
+    def do_POST(self):
+        caller, sites = caller_of(self.headers.get("Authorization", ""))
+        if not caller:
+            return self.answer(401, {"error": "unknown key"})
+        if self.path != "/browse":
+            return self.answer(404, {"error": "not found"})
+        n = int(self.headers.get("Content-Length") or 0)
+        if not 0 < n <= 10000:
+            return self.answer(400, {"error": "send a small JSON body"})
+        try:
+            req = json.loads(self.rfile.read(n))
+        except ValueError:
+            return self.answer(400, {"error": "the body must be JSON"})
+        self.answer(*browse(caller, sites, req if isinstance(req, dict) else {}))
+
+    def log_message(self, *a):
+        pass
+
+
+def serve():
+    os.makedirs(S["STATE"], exist_ok=True)
+    try:
+        for line in open(S["LOG"]).readlines()[-200:]:
+            recent.append(json.loads(line))
+    except (OSError, ValueError):
+        pass
+    threading.Thread(target=bot_loop, daemon=True).start()
+    threading.Thread(target=daily_loop, daemon=True).start()
+    host, port = S["LISTEN"].rsplit(":", 1)
+    ThreadingHTTPServer((host, int(port)), Handler).serve_forever()
+
+
+if __name__ == "__main__":
+    a = sys.argv[1:]
+    if a[:1] == ["serve"]:
+        serve()
+    elif a[:1] == ["token"] and len(a) in (2, 3):
+        new_token(a[1], a[2] if len(a) == 3 else "public")
+    else:
+        sys.exit(__doc__)

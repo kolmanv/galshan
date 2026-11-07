@@ -1,0 +1,83 @@
+# galshan
+
+*galshan* (גלשן) is Hebrew for surfer.
+
+A web browser for AI assistants, with no AI inside. An assistant asks galshan for a page; galshan opens it in a
+fresh headless Chromium, returns what the page shows (text, links, and optionally the JSON the page loaded), and
+closes the browser again. The assistant does the thinking; galshan only browses, under rules the assistant can't
+change.
+
+## Why a separate browser
+
+- **No AI on the browsing side.** Page text is untrusted: it may carry instructions aimed at the assistant. galshan
+  never acts on page text; it only fetches.
+- **Read-only, enforced.** Every request that isn't GET or HEAD is blocked, so a page can't be made to submit a form
+  or post anything, whatever the assistant was talked into.
+- **Away from home.** The browser users can reach the public internet only: never the machine itself, the local
+  network, or any private address (network rules plus a check before each request).
+- **One Linux user per site.** Public pages run as `galshan-public`, which has no logins at all. Sites with a login
+  (planned) each get their own user, so one site's cookies are never visible to another.
+- **Leak guard.** For `GUARD_MINUTES` after an assistant read a protected site, its public pages need the owner's
+  Allow on Telegram. Otherwise an assistant fooled by what it read could carry it off in a web address
+  (`https://example.com/?q=<what it read>`), which read-only rules alone don't stop.
+- **Memory only while browsing.** Each page gets a new browser that exits when the page is read; between requests
+  only the small API process runs (tens of MB). Images, video and fonts aren't loaded.
+
+## API
+
+Every call except `/health` needs `Authorization: Bearer <key>`.
+
+```
+POST /browse   {"url": "https://...", "site": "public", "json": false}
+GET  /health   -> {"ok": true, "stopped": false}
+```
+
+`/browse` answers `url` (after redirects), `status`, `title`, `text` (the page's visible text, up to 60,000
+characters; `text_cut` says if more was cut), `links` (`text` and `url`, up to 150) and `blocked` (how many write and
+private-address requests the page tried). With `"json": true` it adds `json`: up to 10 JSON answers the page fetched
+for itself, which often hold the data more cleanly than the text.
+
+Errors: 400 bad request, 401 unknown key, 403 site not allowed for this caller or the owner denied it, 422 the page
+couldn't be opened (`error` says why), 503 stopped by the owner or busy, 504 too slow.
+
+## The owner's Telegram bot
+
+galshan has its own bot (no AI), separate from the assistants' bots. It sends Allow/Deny buttons for the leak guard,
+a daily summary, and answers `/status`, `/log` (the last 10 pages), `/stop` (open nothing until `/start`) and
+`/start`. It names callers, sites and hosts only, inside code formatting so nothing is a tappable link; it never
+shows page text or full addresses. It listens only to the owner's chat.
+
+## Install
+
+On Debian 12, in its own container or VM with no access to the local network (inbound only from the assistants'
+machines on port 8790), as root, from a clone of this repo:
+
+```
+./install.sh
+galshan-api token nudnik          # prints the caller's key once; only its hash is kept in /etc/galshan/callers
+```
+
+Then put the bot's token and the owner's chat id in `/etc/galshan/telegram.env` (root:galshan, 640):
+
+```
+TELEGRAM_BOT_TOKEN=...
+TELEGRAM_CHAT_ID=...
+```
+
+and `systemctl restart galshan`. Settings: `/etc/galshan/galshan.env` (see `galshan.env.example` and the top of
+`bin/galshan-api`). Requests are logged (time, caller, site, host, result) to `/var/log/galshan/requests.log`.
+
+Keep the key away from the assistant itself where you can: e.g. a root-only proxy on the assistant's machine that
+adds the `Authorization` header, so the assistant reaches galshan only through it.
+
+## Planned
+
+Sites with a login: credentials read through the LastPass CLI by a short-lived login process that hands only the
+cookies to the site's browser user; one-time codes through Telegram. Not built yet.
+
+## Files
+
+- `bin/galshan-api`: the API, the leak guard and the Telegram bot
+- `bin/galshan-browse`: opens one page and exits (run as a site user)
+- `setup/galshan.nft`: keeps the browser users off local and private addresses
+- `setup/galshan.service`, `install.sh`, `galshan.env.example`

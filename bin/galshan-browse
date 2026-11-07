@@ -1,0 +1,121 @@
+#!/opt/galshan/venv/bin/python3
+"""Opens one page in a fresh headless Chromium and prints what it shows, then exits, so no browser stays in memory.
+
+Run by galshan-api as a browser user (galshan-public for public pages), never by hand as root. Reads one JSON request
+on stdin: {"url": "...", "json": false}. Prints one JSON answer: url (after redirects), status, title, text, links,
+and with "json": the JSON that the page itself loaded (fetch/XHR answers), which is often the cleanest form of the
+data. Read-only: every request that isn't GET or HEAD is blocked, and so are images, media and fonts (not needed to
+read, and they cost memory). Only http and https. The network rules (galshan.nft, the container firewall) keep this
+user away from local and private addresses; the checks here are a second layer.
+"""
+import ipaddress
+import json
+import os
+import socket
+import sys
+import urllib.parse
+
+os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", "/opt/galshan/browsers")   # sudo clears the environment
+from playwright.sync_api import Error as PWError, sync_playwright  # noqa: E402
+
+TEXT_MAX = int(os.environ.get("GALSHAN_TEXT_MAX", "60000"))
+LINKS_MAX = 150
+JSON_MAX = 10              # captured JSON answers
+JSON_BYTES = 30000         # per answer
+SKIP = {"image", "media", "font"}
+
+
+def private(host):
+    """True when the host is, or resolves to, an address that isn't public internet."""
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except OSError:
+        return False        # let the browser report it
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0].split("%")[0])
+        if not ip.is_global:
+            return True
+    return False
+
+
+def allowed_url(url):
+    u = urllib.parse.urlsplit(url)
+    return u.scheme in ("http", "https") and u.hostname and not private(u.hostname)
+
+
+def main():
+    req = json.loads(sys.stdin.read())
+    url, want_json = req["url"], bool(req.get("json"))
+    if not allowed_url(url):
+        print(json.dumps({"error": "only public internet addresses (not this machine or the local network)"}))
+        return
+    blocked = {"writes": 0, "private": 0}
+    captured = []
+
+    def route(r):
+        q = r.request
+        if q.method not in ("GET", "HEAD"):
+            blocked["writes"] += 1
+            return r.abort("blockedbyclient")
+        if q.resource_type in SKIP:
+            return r.abort("blockedbyclient")
+        if not q.url.startswith(("http://", "https://", "data:", "blob:")) or (
+                q.url.startswith("http") and not allowed_url(q.url)):
+            blocked["private"] += 1
+            return r.abort("blockedbyclient")
+        return r.continue_()
+
+    def response(resp):
+        if not want_json or len(captured) >= JSON_MAX:
+            return
+        if resp.request.resource_type not in ("xhr", "fetch"):
+            return
+        if "json" not in resp.headers.get("content-type", ""):
+            return
+        try:
+            body = resp.body()
+        except PWError:
+            return
+        captured.append({"url": resp.url[:300], "status": resp.status, "bytes": len(body),
+                         "body": body[:JSON_BYTES].decode("utf-8", "replace")})
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True, args=["--no-sandbox", "--disable-dev-shm-usage",
+                                                          "--disable-gpu", "--no-zygote", "--renderer-process-limit=2"])
+        ctx = browser.new_context(accept_downloads=False, service_workers="block", locale="he-IL",
+                                  timezone_id=os.environ.get("TZ", "Asia/Jerusalem"))
+        ctx.route("**/*", route)
+        page = ctx.new_page()
+        page.on("response", response)
+        try:
+            resp = page.goto(url, wait_until="domcontentloaded", timeout=45000)
+        except PWError as e:
+            msg = str(e).splitlines()[0]
+            if "Download is starting" in msg:
+                msg = "the address is a file download, not a page"
+            print(json.dumps({"error": msg[:300]}))
+            return
+        try:
+            page.wait_for_load_state("networkidle", timeout=6000)
+        except PWError:
+            pass                 # pages that never go quiet: read what is there
+        text = page.evaluate("() => document.body ? document.body.innerText : ''") or ""
+        links = page.evaluate("""() => Array.from(document.querySelectorAll('a[href]')).map(a =>
+            [(a.innerText || a.title || '').trim().replace(/\\s+/g, ' ').slice(0, 100), a.href])
+            .filter(([t, h]) => h.startsWith('http'))""")
+        seen, uniq = set(), []
+        for t, h in links:
+            if h not in seen:
+                seen.add(h)
+                uniq.append({"text": t, "url": h[:500]})
+        out = {"url": page.url, "status": resp.status if resp else None, "title": page.title()[:300],
+               "text": text[:TEXT_MAX], "text_cut": len(text) > TEXT_MAX, "links": uniq[:LINKS_MAX],
+               "blocked": blocked}
+        if want_json:
+            out["json"] = captured[:JSON_MAX]
+        browser.close()
+    print(json.dumps(out, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()
