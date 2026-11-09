@@ -29,6 +29,9 @@ Every call except `/health` needs `Authorization: Bearer <key>`.
 
 ```
 POST /browse   {"url": "https://...", "site": "public", "json": false}
+GET  /features -> what this caller may do, and how (see "Features" below)
+POST /shorten  {"url": "https://...", "name", "expires", "max_clicks", "password", "note"}
+POST /stats    {"short": "https://zip1.io/abc", "password"}
 GET  /health   -> {"ok": true, "stopped": false}
 ```
 
@@ -39,6 +42,38 @@ for itself, which often hold the data more cleanly than the text.
 
 Errors: 400 bad request, 401 unknown key, 403 site not allowed for this caller or the owner denied it, 422 the page
 couldn't be opened (`error` says why), 503 stopped by the owner or busy, 504 too slow.
+
+## Features
+
+`GET /features` tells a caller what it may do and how, for people and programs alike: for each feature its `name`,
+`method` and `path`, a `summary`, `how` to use it, the `input` as a JSON Schema (each field explained), what it
+`returns`, what can be done with the result (`after`), what needs the owner's Allow (`asks_owner`), and its `limits`. A client can build its
+tools from it, so new features reach every client without changes there: nudnik's MCP server
+([galshan-mcp](https://github.com/kolmanv/nudnik/blob/main/bin/galshan-mcp)) does exactly that.
+
+## Short links
+
+`/shorten` makes a short link on [zip1.io](https://zip1.io): free, no key, no account. Extras, all optional:
+
+| Field | What it does |
+|---|---|
+| `name` | The ending, `zip1.io/<name>`: 1-12 letters, digits, `-` or `_`; case matters; must be free |
+| `expires` | When the link stops working: `30m`, `12h`, `7d`, `4w`, or a time like `2026-12-31T18:00+02:00`; at least 5 minutes ahead |
+| `max_clicks` | The link stops working after this many clicks |
+| `password` | Visitors must type it to open the link; it also guards the stats. `true` makes one; or your own: 8+ characters with a letter, a digit and `@` or `.` |
+| `note` | A short note kept with the link at zip1.io (up to 100 characters) |
+
+The answer holds `short`, `url`, `created` and the extras that were set, including the password. `/stats` gives a
+link's clicks (total, unique, last, top countries) and limits; anyone holding a link without a password can see them
+too. **A zip1.io link can't be renamed, edited or deleted later**: set `expires` or `max_clicks` to limit its life.
+
+Only callers whose sites list includes the word `shorten` may use them (`galshan-api token nudnik public,shorten`).
+Any address can be shortened, Google Drive and Docs links included: Google still blocks anyone without access to the
+file, whatever link they came from. A short link is public, though, so when the address is itself a key the owner
+must tap Allow on Telegram first: a user name or password in it, parameters such as keys, tokens, codes and
+signatures, share links of services that don't check access (Dropbox, OneDrive, iCloud, WeTransfer, Zoom and others),
+or a private network address. No answer in 2 minutes means no. The leak guard applies as for public pages, and the owner's bot reports every link made (host, ending and which extras; never
+the password). zip1.io allows 10 links a minute and 1,000 a day from one address; galshan keeps to the first.
 
 ## The owner's Telegram bot
 
@@ -77,7 +112,7 @@ cookies to the site's browser user; one-time codes through Telegram. Not built y
 
 ## Files
 
-- `bin/galshan-api`: the API, the leak guard and the Telegram bot
+- `bin/galshan-api`: the API, the leak guard, short links and the Telegram bot
 - `bin/galshan-browse`: opens one page and exits (run as a site user)
 - `setup/galshan.nft`: keeps the browser users off local and private addresses
 - `setup/galshan.service`, `install.sh`, `galshan.env.example`

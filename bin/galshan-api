@@ -4,10 +4,13 @@ fresh headless browser under a separate Linux user, returns what the page shows,
 
   galshan-api serve                    run the API and the Telegram bot (galshan.service)
   galshan-api token <name> [sites]     print a new key for a caller; only its hash is stored (sites: comma-separated,
-                                       default "public")
+                                       default "public"; the word "shorten" also allows short links)
 
 API (every call except /health needs "Authorization: Bearer <key>"):
   POST /browse  {"url": "https://...", "site": "public", "json": false}  -> url, status, title, text, links (+ json)
+  GET  /features                                                        -> what this caller can do, and how
+  POST /shorten {"url": "https://...", "name", "expires", "max_clicks", "password", "note"}  -> short (zip1.io)
+  POST /stats   {"short": "https://zip1.io/abc", "password"}            -> clicks of a short link
   GET  /health                                                          -> {"ok": true, "stopped": false}
 
 Rules it enforces, whatever the caller asks:
@@ -15,6 +18,9 @@ Rules it enforces, whatever the caller asks:
 - Each site runs as its own Linux user, galshan-<site> ("galshan-public" for public pages, with no logins at all).
 - Leak guard: for GUARD_MINUTES after a caller read a protected site (any site but "public"), its public pages need
   the owner's Allow on Telegram, so what it read can't be carried off in a web address.
+- Short links (zip1.io, only for callers allowed "shorten"): any address, but one that is itself a key (tokens,
+  signatures, passwords, share links of services that don't check access) needs the owner's Allow on Telegram first,
+  the leak guard applies as for public pages, and the owner gets a Telegram note for every link made.
 - The owner's Telegram bot (no AI): Allow/Deny buttons, alerts, a daily summary, /status /log /stop /start. It never
   shows page text, full addresses or tappable links: only site names and host names.
 
@@ -24,9 +30,11 @@ TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID), STATE (/var/lib/galshan), LOG (/var/lo
 GUARD_MINUTES (30), MAX_BROWSERS (2), DAILY_AT (21:00), BROWSE (/opt/galshan/bin/galshan-browse).
 """
 import collections
+import datetime
 import hashlib
 import hmac
 import html
+import ipaddress
 import json
 import os
 import re
@@ -35,6 +43,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -49,13 +58,14 @@ def settings():
             for line in open(path):
                 if "=" in line and not line.lstrip().startswith("#"):
                     k, v = line.strip().split("=", 1)
-                    s[k] = v.strip().strip('"')
+                    s[k.strip()] = re.split(r"\s+#", v, maxsplit=1)[0].strip().strip('"')
     s.update({k: v for k, v in os.environ.items() if k in s})
     return s
 
 
 S = settings()
 SITE_RE = re.compile(r"^[a-z0-9-]{1,20}$")
+PERMISSIONS = {"shorten"}           # words in a caller's sites list that allow a feature instead of a site
 NAME_RE = re.compile(r"^[a-z0-9-]{1,30}$")
 BROWSERS = threading.BoundedSemaphore(int(S["MAX_BROWSERS"]))
 GUARD = int(S["GUARD_MINUTES"]) * 60
@@ -93,13 +103,18 @@ def new_token(name, sites):
 
 # ---- Telegram (the owner's own bot: no AI, only fixed messages) ---------------------------------------------------
 
-def tg_conf():
+def env_file(path):
     c = {}
-    if os.path.exists(S["TELEGRAM_ENV"]):
-        for line in open(S["TELEGRAM_ENV"]):
+    if os.path.exists(path):
+        for line in open(path):
             if "=" in line and not line.lstrip().startswith("#"):
                 k, v = line.strip().split("=", 1)
-                c[k] = v.strip().strip('"')
+                c[k.strip()] = re.split(r"\s+#", v, maxsplit=1)[0].strip().strip('"')   # drop a trailing comment
+    return c
+
+
+def tg_conf():
+    c = env_file(S["TELEGRAM_ENV"])
     return c.get("TELEGRAM_BOT_TOKEN"), c.get("TELEGRAM_CHAT_ID")
 
 
@@ -113,7 +128,7 @@ def tg(method, **params):
         with urllib.request.urlopen(f"https://api.telegram.org/bot{token}/{method}", data, timeout=70) as r:
             return json.load(r).get("result")
     except Exception as e:  # noqa: BLE001 - the bot must never take the API down
-        print(f"telegram {method}: {type(e).__name__}", file=sys.stderr)
+        print(f"telegram {method}: {type(e).__name__} {getattr(e, 'code', '')}", file=sys.stderr, flush=True)
         return None
 
 
@@ -130,21 +145,23 @@ def code(s):
     return f"<code>{html.escape(s)}</code>"
 
 
-def ask_owner(caller, host, site):
-    """Leak guard: ask the owner on Telegram; wait up to 2 minutes; no answer means no."""
+def ask_owner(caller, host, site=None, question=None, what="page"):
+    """Ask the owner on Telegram (the leak guard, or a question of its own); wait up to 2 minutes; no answer is no."""
     rid = secrets.token_hex(6)
     ev = threading.Event()
     with lock:
         pending[rid] = {"event": ev, "allowed": False, "caller": caller, "host": host}
-    msg = say(f"🔐 {code(caller)} read {code(site)} {int((time.time() - (guard_until[caller] - GUARD)) / 60)} min ago "
-              f"and now wants a public page on {code(host)}.\nAllow this one page?",
+    if question is None:
+        question = (f"{code(caller)} read {code(site)} {int((time.time() - (guard_until[caller] - GUARD)) / 60)} min "
+                    f"ago and now wants a public page on {code(host)}.\nAllow this one page?")
+    msg = say(f"🔐 {question}",
               [{"text": "Allow", "callback_data": f"a:{rid}"}, {"text": "Deny", "callback_data": f"d:{rid}"}])
     ev.wait(120)
     with lock:
         allowed = pending.pop(rid)["allowed"]
     if msg and not allowed and not ev.is_set():
         tg("editMessageText", chat_id=msg["chat"]["id"], message_id=msg["message_id"],
-           text=f"⌛ No answer: {caller}'s page on {host} was not opened.")
+           text=f"⌛ No answer: {caller}'s {what} on {host} was not made.")
     return allowed
 
 
@@ -167,19 +184,30 @@ def log_text():
                      f"{code(r['host'])} {r['status']}" for r in rows)
 
 
+COMMANDS = [{"command": "status", "description": "Running or stopped, pages today, leak guard"},
+            {"command": "log", "description": "The last 10 pages opened"},
+            {"command": "stop", "description": "Open nothing until /start"},
+            {"command": "start", "description": "Open pages again"}]
+
+
 def bot_loop():
-    offset = 0
+    offset, menu = 0, False
     while True:
         token, chat = tg_conf()
         if not token or not chat:
             time.sleep(60)
             continue
+        if not menu:
+            menu = tg("setMyCommands", commands=COMMANDS) is not None   # the menu shown when typing "/"
         updates = tg("getUpdates", offset=offset, timeout=50, allowed_updates=["message", "callback_query"]) or []
         if not updates:
             time.sleep(1)
         for u in updates:
             offset = u["update_id"] + 1
             cb, m = u.get("callback_query"), u.get("message")
+            src = str(((cb or {}).get("message") or m or {}).get("chat", {}).get("id", ""))
+            if src != chat:
+                print("bot: ignored a message from another chat", file=sys.stderr, flush=True)
             if cb and str(cb.get("message", {}).get("chat", {}).get("id")) == chat:
                 kind, _, rid = (cb.get("data") or "").partition(":")
                 with lock:
@@ -246,9 +274,9 @@ def browse(caller, sites, req):
         return 503, {"error": "galshan is stopped by the owner"}
     if u.scheme not in ("http", "https") or not u.hostname or len(url) > 4000:
         return 400, {"error": "give a full http(s) address"}
-    if not SITE_RE.match(site) or site not in sites:
+    if not SITE_RE.match(site) or site not in sites - PERMISSIONS:
         record(caller, site, host, "no-site", started)
-        return 403, {"error": f"you may use only: {', '.join(sorted(sites))}"}
+        return 403, {"error": f"you may use only: {', '.join(sorted(sites - PERMISSIONS))}"}
     if site == "public" and guard_until.get(caller, 0) > time.time():
         if not ask_owner(caller, host, guard_site.get(caller, "?")):
             record(caller, site, host, "denied", started)
@@ -280,6 +308,233 @@ def browse(caller, sites, req):
     return 200, out
 
 
+# ---- short links (zip1.io) ---------------------------------------------------------------------------------------
+
+ZIP1 = "https://zip1.io"
+SECRET_PARAMS = re.compile(r"^(x-amz-.*|x-goog-.*|.*token.*|.*secret.*|.*passw.*|.*api_?key.*|key|sig|signature|auth.*|"
+                           r"code|otp|pwd|pass|session.*|sid|resourcekey|rlkey|invite.*)$", re.I)
+# File-sharing links that often open for anyone holding them, without a sign-in check. Google Drive and Docs aren't
+# here: Google itself blocks anyone without access to the file, whatever link they came from.
+SHARE_HOSTS = ("photos.app.goo.gl", "dropbox.com", "1drv.ms", "onedrive.live.com", "sharepoint.com", "icloud.com",
+               "wetransfer.com", "we.tl", "box.com", "zoom.us")
+GOOGLE_FILES = ("drive.google.com", "docs.google.com")
+ALIAS_RE = re.compile(r"^[A-Za-z0-9_-]{1,12}$")
+SHORT_RE = re.compile(r"^(?:(?:https?://)?zip1\.io/)?([A-Za-z0-9_-]{1,12})$")
+zip1_calls = collections.deque(maxlen=10)
+
+
+def sensitive_reason(url):
+    """Why a short link for this address needs the owner's Allow first, or None. Short links are public and passed on,
+    so an address that is itself a key (a token, a signed download, a share link) must not go out unseen."""
+    u = urllib.parse.urlsplit(url)
+    host = (u.hostname or "").lower()
+    if u.scheme not in ("http", "https") or not host or len(url) > 4000:
+        return "it isn't a usual web address"
+    if u.username or u.password:
+        return "the address holds a user name or password"
+    try:
+        if not ipaddress.ip_address(host).is_global:
+            return "the address is on a private network"
+    except ValueError:
+        if host.endswith((".local", ".lan", ".home", ".internal", ".home.arpa", ".localhost")):
+            return "the address is on a private network"
+    params = urllib.parse.parse_qsl(u.query) + urllib.parse.parse_qsl(u.fragment.split("?")[-1])
+    google = host in GOOGLE_FILES
+    if any(SECRET_PARAMS.match(k) and not (google and k.lower() == "resourcekey") for k, _ in params):
+        return "the address carries a key, token or code"
+    if any(host == h or host.endswith("." + h) for h in SHARE_HOSTS):
+        return f"{host} share links often open for anyone who has them"
+    return None
+
+
+def zip1(path, body=None, headers=None):
+    """One call to zip1.io; answers (HTTP status, JSON). It needs no key or account."""
+    with lock:
+        if len(zip1_calls) == 10 and time.time() - zip1_calls[0] < 60:
+            raise RuntimeError(f"zip1.io allows 10 links a minute; try again in {int(61 - time.time() + zip1_calls[0])} s")
+        if body is not None:
+            zip1_calls.append(time.time())
+    req = urllib.request.Request(ZIP1 + path, json.dumps(body).encode() if body is not None else None,
+                                 {"User-Agent": "galshan", "Content-Type": "application/json", **(headers or {})})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return r.status, json.load(r)
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, json.load(e)
+        except ValueError:
+            return e.code, {}
+    except Exception as e:  # noqa: BLE001
+        raise RuntimeError(f"zip1.io didn't answer ({type(e).__name__})") from None
+
+
+def expiry(value):
+    """"30m", "12h", "7d", "4w" or an ISO 8601 time -> ISO 8601 in UTC; at least 5 minutes ahead."""
+    m = re.match(r"^(\d{1,4})\s*([mhdw])$", value.strip().lower())
+    if m:
+        unit = {"m": "minutes", "h": "hours", "d": "days", "w": "weeks"}[m[2]]
+        t = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(**{unit: int(m[1])})
+    else:
+        try:
+            t = datetime.datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        except ValueError:
+            raise ValueError("expires: like 30m, 12h, 7d, 4w or 2026-12-31T18:00+02:00") from None
+        if t.tzinfo is None:
+            t = t.astimezone()                                  # a time without a zone is local time
+    if t < datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=5):
+        raise ValueError("expires: at least 5 minutes from now")
+    return t.astimezone(datetime.timezone.utc).isoformat(timespec="seconds")
+
+
+def link_password(value):
+    if value is True:
+        return f"z{secrets.token_hex(4)}.{secrets.randbelow(900) + 100}"   # a letter, digits and a "."
+    p = str(value)
+    if not (8 <= len(p) <= 100 and re.search(r"[A-Za-z]", p) and re.search(r"\d", p) and re.search(r"[@.]", p)):
+        raise ValueError("password: true (galshan makes one), or 8+ characters with a letter, a digit and @ or .")
+    return p
+
+
+def shorten(caller, sites, req):
+    started = time.time()
+    if "shorten" not in sites:
+        return 403, {"error": "you may not make short links"}
+    if os.path.exists(STOPPED):
+        record(caller, "zip1", "zip1.io", "stopped", started)
+        return 503, {"error": "galshan is stopped by the owner"}
+    url = str(req.get("url") or "").strip()
+    host = (urllib.parse.urlsplit(url).hostname or "?")[:100]
+    body = {"url": url}
+    try:
+        if req.get("name"):
+            if not ALIAS_RE.match(str(req["name"])):
+                raise ValueError("name: 1-12 letters, digits, - or _ (case matters)")
+            body["alias"] = str(req["name"])
+        if req.get("expires"):
+            body["expiration-time"] = expiry(str(req["expires"]))
+        if req.get("max_clicks") not in (None, 0, ""):
+            n = int(req["max_clicks"])
+            if not 1 <= n <= 1_000_000:
+                raise ValueError("max_clicks: 1 to 1,000,000")
+            body["max-clicks"] = n
+        if req.get("password"):
+            body["password"] = link_password(req["password"])
+        if req.get("note"):
+            body["description"] = str(req["note"])[:100]
+    except (ValueError, TypeError) as e:
+        return 400, {"error": str(e)}
+    if urllib.parse.urlsplit(url).scheme not in ("http", "https") or not host or host == "?" or len(url) > 4000:
+        return 400, {"error": "give a full http(s) address"}
+    why = sensitive_reason(url)
+    if why and not ask_owner(caller, host, what="short link", question=(
+            f"{code(caller)} wants a short link for an address on {code(host)}: {html.escape(why)}.\n"
+            f"Allow this one link?")):
+        record(caller, "zip1", host, "denied", started)
+        return 403, {"error": f"the owner didn't allow it ({why})"}
+    if guard_until.get(caller, 0) > time.time() and not ask_owner(caller, host, guard_site.get(caller, "?")):
+        record(caller, "zip1", host, "denied", started)
+        return 403, {"error": "the owner didn't allow it right after a protected read"}
+    try:
+        st, d = zip1("/api/create", body)
+    except RuntimeError as e:
+        record(caller, "zip1", host, "error", started)
+        return 502, {"error": str(e)}
+    if st != 200 or not d.get("short_url"):
+        record(caller, "zip1", host, "failed", started)
+        msg = {409: "that ending is taken; choose another", 429: "zip1.io's limit is reached (10 a minute, 1,000 a "
+               "day); try later"}.get(st) or d.get("message") or f"zip1.io answered {st}"
+        return (st if st in (400, 403, 409, 429) else 502), {"error": msg, "reason": d.get("reason")}
+    record(caller, "zip1", host, "shortened", started)
+    out = {"short": d["short_url"], "url": url, "created": d.get("created_at"),
+           "expires": body.get("expiration-time"), "max_clicks": body.get("max-clicks"),
+           "password": body.get("password"), "note": body.get("description")}
+    extras = [x for x, on in (("expires", out["expires"]), (f"{out['max_clicks']} clicks", out["max_clicks"]),
+                              ("password", out["password"])) if on]
+    say(f"🔗 {code(caller)} made zip1.io/{code(d['short_url'].rsplit('/', 1)[-1])} for a page on {code(host)}"
+        + (f" ({', '.join(extras)})." if extras else "."))
+    return 200, {k: v for k, v in out.items() if v is not None}
+
+
+def link_stats(caller, sites, req):
+    if "shorten" not in sites:
+        return 403, {"error": "you may not use short links"}
+    m = SHORT_RE.match(str(req.get("short") or "").strip())
+    if not m:
+        return 400, {"error": "short: a zip1.io link, like https://zip1.io/abc"}
+    headers = {"X-Link-Password": str(req["password"])} if req.get("password") else {}
+    try:
+        st, d = zip1(f"/api/stats/{m[1]}", headers=headers)
+    except RuntimeError as e:
+        return 502, {"error": str(e)}
+    if st != 200:
+        msg = {404: "no such short link", 401: "the link has a password: give it as password",
+               429: "too many tries; wait a while"}.get(st, d.get("message") or f"zip1.io answered {st}")
+        return (st if st in (401, 404, 429) else 502), {"error": msg}
+    record(caller, "zip1", "zip1.io", "stats", time.time())
+    return 200, d.get("data") or {}
+
+
+# ---- what a caller can do: GET /features (for people and for programs, e.g. an MCP server) -----------------------
+
+def features(sites):
+    f = []
+    browse_sites = sorted(sites - PERMISSIONS)
+    if browse_sites:
+        f.append({
+            "name": "browse", "method": "POST", "path": "/browse",
+            "summary": "Open a web page in a real headless browser (JavaScript runs) and get its text and links.",
+            "how": "Send the address. Read-only: forms and posts are blocked, and only public addresses open.",
+            "input": {"type": "object", "properties": {
+                "url": {"type": "string", "description": "Full http(s) address"},
+                "site": {"type": "string", "enum": browse_sites, "description": "Which browser user; default public"},
+                "json": {"type": "boolean", "description": "Also return the JSON data the page loaded"}},
+                "required": ["url"]},
+            "returns": "url, status, title, text (text_cut if longer), links, blocked; json with json: true.",
+            "limits": f"Up to {S['MAX_BROWSERS']} pages at a time; 100 s a page."})
+    if "shorten" in sites:
+        f.append({
+            "name": "shorten", "method": "POST", "path": "/shorten",
+            "summary": "Make a public short link on zip1.io (free, no account), with optional extras.",
+            "how": "Send the long address; add any extras below. The answer holds the short link (and the password, "
+                   "if one was set). Anyone can open a short link, so some addresses need the owner's Allow first.",
+            "input": {"type": "object", "properties": {
+                "url": {"type": "string", "description": "The public http(s) address to shorten"},
+                "name": {"type": "string", "description": "Chosen ending: zip1.io/<name>; 1-12 letters, digits, - or "
+                                                          "_; case matters; must be free"},
+                "expires": {"type": "string", "description": "When the link stops working: 30m, 12h, 7d, 4w, or a "
+                                                             "time like 2026-12-31T18:00+02:00; at least 5 min ahead"},
+                "max_clicks": {"type": "integer", "description": "The link stops working after this many clicks"},
+                "password": {"type": ["boolean", "string"], "description": "Visitors must type it to open the link "
+                             "(it also guards the stats). true = galshan makes one; or 8+ characters with a letter, "
+                             "a digit and @ or ."},
+                "note": {"type": "string", "description": "A short note kept with the link at zip1.io (up to 100 "
+                                                          "characters); never put private details in it"}},
+                "required": ["url"]},
+            "returns": "short, url, created, and the extras that were set (expires, max_clicks, password, note).",
+            "after": ["Share or open the short link like any address.",
+                      "See its clicks with stats (anyone holding a link without a password can see them too).",
+                      "It can't be renamed, edited or deleted later, at all: to limit its life set expires or "
+                      "max_clicks when making it."],
+            "asks_owner": "Any address can be shortened, Google Drive and Docs links included (Google still blocks "
+                          "anyone without access). The owner must tap Allow on Telegram first when the address holds a "
+                          "user name or password, a key, token, code or signature, is a share link of Dropbox, "
+                          "OneDrive, iCloud, WeTransfer, Zoom and the like, or is on a private network; and right "
+                          "after a protected read (the leak guard). No answer in 2 minutes means no.",
+            "limits": "10 links a minute and 1,000 a day. The owner gets a Telegram note for every link."})
+        f.append({
+            "name": "stats", "method": "POST", "path": "/stats",
+            "summary": "Clicks of a zip1.io short link: total, unique, last click, top countries, limits.",
+            "how": "Send the short link, and its password if it has one.",
+            "input": {"type": "object", "properties": {
+                "short": {"type": "string", "description": "The short link, like https://zip1.io/abc"},
+                "password": {"type": "string", "description": "The link's password, if it has one"}},
+                "required": ["short"]},
+            "returns": "short_code, total_clicks, unique_clicks, creation_date, last_click, click_limit, "
+                       "expiration_time, is_password_protected, top_countries, recent_clicks.",
+            "limits": "30 a minute."})
+    return {"service": "galshan", "features": f}
+
+
 class Handler(BaseHTTPRequestHandler):
     def answer(self, code_, body):
         data = json.dumps(body, ensure_ascii=False).encode()
@@ -292,13 +547,18 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/health":
             return self.answer(200, {"ok": True, "stopped": os.path.exists(STOPPED)})
+        caller, sites = caller_of(self.headers.get("Authorization", ""))
+        if not caller:
+            return self.answer(401, {"error": "unknown key"})
+        if self.path == "/features":
+            return self.answer(200, features(sites))
         self.answer(404, {"error": "not found"})
 
     def do_POST(self):
         caller, sites = caller_of(self.headers.get("Authorization", ""))
         if not caller:
             return self.answer(401, {"error": "unknown key"})
-        if self.path != "/browse":
+        if self.path not in ("/browse", "/shorten", "/stats"):
             return self.answer(404, {"error": "not found"})
         n = int(self.headers.get("Content-Length") or 0)
         if not 0 < n <= 10000:
@@ -307,7 +567,10 @@ class Handler(BaseHTTPRequestHandler):
             req = json.loads(self.rfile.read(n))
         except ValueError:
             return self.answer(400, {"error": "the body must be JSON"})
-        self.answer(*browse(caller, sites, req if isinstance(req, dict) else {}))
+        req = req if isinstance(req, dict) else {}
+        if self.path == "/browse":
+            return self.answer(*browse(caller, sites, req))
+        self.answer(*(shorten if self.path == "/shorten" else link_stats)(caller, sites, req))
 
     def log_message(self, *a):
         pass
