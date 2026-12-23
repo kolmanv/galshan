@@ -9,7 +9,7 @@ table inet galshan {
   chain output {
     type filter hook output priority 0; policy accept;
     meta skuid 10001 ct state established,related accept
-    meta skuid 10001 ip daddr { ${dns:-127.0.0.11} } ct original proto-dst 53 accept   # Docker's DNS moves port 53 before this hook
+    meta skuid 10001 ip daddr { ${dns:-127.0.0.11} } meta l4proto { tcp, udp } ct original proto-dst 53 accept   # Docker's DNS moves port 53 before this hook
     meta skuid 10001 ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 } reject
     meta skuid 10001 ip6 daddr { ::1, ::ffff:0:0/96, fc00::/7, fe80::/10, ff00::/8 } reject
   }
