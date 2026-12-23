@@ -1,0 +1,13 @@
+# galshan in a container, e.g. behind a tachles v2 keeper: one key from the environment (CALLER_KEY), public pages only,
+# no Telegram bot. The container is the isolation, so the browser runs as the API's own user (BROWSE_AS=-), no sudo.
+FROM debian:12-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
+ARG PW=1.60.0
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/galshan/browsers DEBIAN_FRONTEND=noninteractive
+RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends python3-venv >/dev/null \
+ && python3 -m venv /opt/galshan/venv && /opt/galshan/venv/bin/pip install -q "playwright==$PW" \
+ && /opt/galshan/venv/bin/playwright install --with-deps chromium && rm -rf /var/lib/apt/lists/* \
+ && useradd --system --uid 10001 --create-home --home-dir /var/lib/galshan galshan && install -d -o galshan /var/log/galshan
+COPY bin/galshan-api bin/galshan-browse /opt/galshan/bin/
+USER galshan
+ENV BROWSE_AS=- LISTEN=0.0.0.0:8790
+CMD ["/opt/galshan/bin/galshan-api", "serve"]

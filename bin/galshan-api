@@ -52,7 +52,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 def settings():
     s = {"LISTEN": "0.0.0.0:8790", "CALLERS": "/etc/galshan/callers", "TELEGRAM_ENV": "/etc/galshan/telegram.env",
          "STATE": "/var/lib/galshan", "LOG": "/var/log/galshan/requests.log", "GUARD_MINUTES": "30",
-         "MAX_BROWSERS": "2", "DAILY_AT": "21:00", "BROWSE": "/opt/galshan/bin/galshan-browse"}
+         "MAX_BROWSERS": "2", "DAILY_AT": "21:00", "BROWSE": "/opt/galshan/bin/galshan-browse", "CALLER_KEY": "",
+         "BROWSE_AS": ""}
     for path in ("/etc/galshan/galshan.env",):
         if os.path.exists(path):
             for line in open(path):
@@ -81,6 +82,8 @@ lock = threading.Lock()
 
 def caller_of(header):
     key = header[7:].strip() if header.startswith("Bearer ") else ""
+    if key and S["CALLER_KEY"] and hmac.compare_digest(key, S["CALLER_KEY"]):  # one caller, public pages (a container)
+        return "assistant", {"public"}
     if not key or not os.path.exists(S["CALLERS"]):
         return None, None
     digest = hashlib.sha256(key.encode()).hexdigest()
@@ -285,7 +288,7 @@ def browse(caller, sites, req):
         record(caller, site, host, "busy", started)
         return 503, {"error": "galshan is busy; try again in a minute"}
     try:
-        r = subprocess.run(["sudo", "-n", "-u", f"galshan-{site}", S["BROWSE"]],
+        r = subprocess.run([S["BROWSE"]] if S["BROWSE_AS"] == "-" else ["sudo", "-n", "-u", f"galshan-{site}", S["BROWSE"]],
                            input=json.dumps({"url": url, "json": bool(req.get("json"))}).encode(),
                            capture_output=True, timeout=100)
     except subprocess.TimeoutExpired:
@@ -535,9 +538,32 @@ def features(sites):
     return {"service": "galshan", "features": f}
 
 
+def mcp(caller, sites, req):
+    """MCP over HTTP (JSON answers, no sessions): the tools are the caller's features, so each new feature is a tool."""
+    method, params, rid = req.get("method"), req.get("params") or {}, req.get("id")
+    feats = {f["name"]: f for f in features(sites)["features"]}
+    if method == "initialize":
+        result = {"protocolVersion": params.get("protocolVersion", "2025-06-18"), "capabilities": {"tools": {}},
+                  "serverInfo": {"name": "galshan", "version": "1"}}
+    elif method == "tools/list":
+        result = {"tools": [{"name": n, "description": " ".join(str(f.get(k, "")) for k in ("summary", "how", "asks_owner", "limits")).strip(),
+                             "inputSchema": f["input"]} for n, f in feats.items()]}
+    elif method == "tools/call" and params.get("name") in feats:
+        args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+        code_, out = {"browse": browse, "shorten": shorten, "stats": link_stats}[params["name"]](caller, sites, args)
+        result = {"content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False)}], "isError": code_ != 200}
+    elif method == "ping":
+        result = {}
+    elif rid is None:  # a notification (e.g. notifications/initialized): nothing to answer
+        return 202, None
+    else:
+        return 200, {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"unknown method {method}"}}
+    return 200, {"jsonrpc": "2.0", "id": rid, "result": result}
+
+
 class Handler(BaseHTTPRequestHandler):
     def answer(self, code_, body):
-        data = json.dumps(body, ensure_ascii=False).encode()
+        data = b"" if body is None else json.dumps(body, ensure_ascii=False).encode()
         self.send_response(code_)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
@@ -558,7 +584,7 @@ class Handler(BaseHTTPRequestHandler):
         caller, sites = caller_of(self.headers.get("Authorization", ""))
         if not caller:
             return self.answer(401, {"error": "unknown key"})
-        if self.path not in ("/browse", "/shorten", "/stats"):
+        if self.path not in ("/browse", "/shorten", "/stats", "/mcp"):
             return self.answer(404, {"error": "not found"})
         n = int(self.headers.get("Content-Length") or 0)
         if not 0 < n <= 10000:
@@ -570,6 +596,8 @@ class Handler(BaseHTTPRequestHandler):
         req = req if isinstance(req, dict) else {}
         if self.path == "/browse":
             return self.answer(*browse(caller, sites, req))
+        if self.path == "/mcp":
+            return self.answer(*mcp(caller, sites, req))
         self.answer(*(shorten if self.path == "/shorten" else link_stats)(caller, sites, req))
 
     def log_message(self, *a):
