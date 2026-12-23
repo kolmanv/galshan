@@ -2,7 +2,7 @@
 # Install or update galshan on Debian 12, as root, from a clone of this repo. Safe to run again.
 set -eu
 cd "$(dirname "$0")"
-PW=1.48.0
+PW=1.60.0
 export DEBIAN_FRONTEND=noninteractive
 apt-get install -y -qq python3-venv nftables sudo >/dev/null
 getent group galshan-browsers >/dev/null || groupadd --system galshan-browsers
