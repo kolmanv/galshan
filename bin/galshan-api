@@ -538,6 +538,9 @@ def features(sites):
     return {"service": "galshan", "features": f}
 
 
+TOOLS = {"browse": browse, "shorten": shorten, "stats": link_stats}  # a new feature: add it here too
+
+
 def mcp(caller, sites, req):
     """MCP over HTTP (JSON answers, no sessions): the tools are the caller's features, so each new feature is a tool."""
     method, params, rid = req.get("method"), req.get("params") or {}, req.get("id")
@@ -548,9 +551,11 @@ def mcp(caller, sites, req):
     elif method == "tools/list":
         result = {"tools": [{"name": n, "description": " ".join(str(f.get(k, "")) for k in ("summary", "how", "asks_owner", "limits")).strip(),
                              "inputSchema": f["input"]} for n, f in feats.items()]}
-    elif method == "tools/call" and params.get("name") in feats:
+    elif method == "tools/call":
+        if not (tool := params.get("name") in feats and TOOLS.get(params["name"])):
+            return 200, {"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "unknown tool"}}
         args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
-        code_, out = {"browse": browse, "shorten": shorten, "stats": link_stats}[params["name"]](caller, sites, args)
+        code_, out = tool(caller, sites, args)
         result = {"content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False)}], "isError": code_ != 200}
     elif method == "ping":
         result = {}

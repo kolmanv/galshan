@@ -43,6 +43,14 @@ def allowed_url(url):
     return u.scheme in ("http", "https") and u.hostname and not private(u.hostname)
 
 
+def site(u):
+    """The site a page is on, as the browser sees it (www. and Unicode names folded); "" if it can't be read."""
+    try:
+        return (urllib.parse.urlsplit(u).hostname or "").removeprefix("www.").encode("idna").decode()
+    except (UnicodeError, ValueError):
+        return ""
+
+
 def main():
     req = json.loads(sys.stdin.read())
     url, want_json = req["url"], bool(req.get("json"))
@@ -50,16 +58,18 @@ def main():
         print(json.dumps({"error": "only public internet addresses (not this machine or the local network)"}))
         return
     blocked = {"writes": 0, "private": 0}
-    captured, moved, at = [], [], [url]
+    captured, moved, target = [], [], url
     stay = os.environ.get("STAY_ON_SITE") == "1"  # the page may not take the browser to another site: "moved_to" instead
-    site = lambda u: (urllib.parse.urlsplit(u).hostname or "").removeprefix("www.")
 
     def navigate(r, q):
         """The page itself, step by step: a redirect is never followed by the browser, so each step is checked."""
-        if site(q.url) != site(at[0]):
+        if site(q.url) != site(url):
             moved.append(q.url)
             return r.abort("blockedbyclient")
-        resp = r.fetch(max_redirects=0)
+        try:  # the whole answer comes into memory: a huge file can hit the container's limit (it then restarts)
+            resp = r.fetch(max_redirects=0)
+        except PWError:
+            return r.abort()
         if 300 <= resp.status < 400 and resp.headers.get("location"):
             moved.append(urllib.parse.urljoin(q.url, resp.headers["location"]))
             return r.abort("blockedbyclient")
@@ -104,11 +114,11 @@ def main():
         page.on("response", response)
         for _ in range(10):
             try:
-                resp = page.goto(at[0], wait_until="domcontentloaded", timeout=45000)
+                resp = page.goto(target, wait_until="domcontentloaded", timeout=45000)
                 break
             except PWError as e:
                 if moved and site(moved[-1]) == site(url):  # a redirect within the site: open the next step
-                    at[0] = moved.pop()
+                    target = moved.pop()
                     continue
                 msg = f"the page moved to another site: {moved[-1]}" if moved else str(e).splitlines()[0]
                 if "Download is starting" in msg:
