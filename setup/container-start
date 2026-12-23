@@ -1,0 +1,17 @@
+#!/bin/sh
+# Container entry (Dockerfile): as root only to keep galshan (uid 10001) off this machine and private networks, in the
+# kernel as galshan.nft does on a host, so no redirect or DNS answer gets around it; then galshan with no capabilities.
+set -e
+dns=$(awk '/^nameserver [0-9.]+$/ {printf "%s%s", sep, $2; sep=", "}' /etc/resolv.conf)  # e.g. 127.0.0.11 (Docker's)
+nft -f - <<NFT
+table inet galshan {
+  chain output {
+    type filter hook output priority 0; policy accept;
+    meta skuid 10001 ct state established,related accept
+    meta skuid 10001 ip daddr { ${dns:-127.0.0.11} } meta l4proto { tcp, udp } th dport 53 accept
+    meta skuid 10001 ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 } reject
+    meta skuid 10001 ip6 daddr { ::1, ::ffff:0:0/96, fc00::/7, fe80::/10, ff00::/8 } reject
+  }
+}
+NFT
+exec setpriv --reuid 10001 --regid 10001 --clear-groups --inh-caps=-all --bounding-set=-all "$@"

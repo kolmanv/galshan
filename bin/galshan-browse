@@ -50,7 +50,20 @@ def main():
         print(json.dumps({"error": "only public internet addresses (not this machine or the local network)"}))
         return
     blocked = {"writes": 0, "private": 0}
-    captured = []
+    captured, moved, at = [], [], [url]
+    stay = os.environ.get("STAY_ON_SITE") == "1"  # the page may not take the browser to another site: "moved_to" instead
+    site = lambda u: (urllib.parse.urlsplit(u).hostname or "").removeprefix("www.")
+
+    def navigate(r, q):
+        """The page itself, step by step: a redirect is never followed by the browser, so each step is checked."""
+        if site(q.url) != site(at[0]):
+            moved.append(q.url)
+            return r.abort("blockedbyclient")
+        resp = r.fetch(max_redirects=0)
+        if 300 <= resp.status < 400 and resp.headers.get("location"):
+            moved.append(urllib.parse.urljoin(q.url, resp.headers["location"]))
+            return r.abort("blockedbyclient")
+        return r.fulfill(response=resp)
 
     def route(r):
         q = r.request
@@ -63,6 +76,8 @@ def main():
                 q.url.startswith("http") and not allowed_url(q.url)):
             blocked["private"] += 1
             return r.abort("blockedbyclient")
+        if stay and q.is_navigation_request() and q.frame.parent_frame is None:
+            return navigate(r, q)
         return r.continue_()
 
     def response(resp):
@@ -87,13 +102,21 @@ def main():
         ctx.route("**/*", route)
         page = ctx.new_page()
         page.on("response", response)
-        try:
-            resp = page.goto(url, wait_until="domcontentloaded", timeout=45000)
-        except PWError as e:
-            msg = str(e).splitlines()[0]
-            if "Download is starting" in msg:
-                msg = "the address is a file download, not a page"
-            print(json.dumps({"error": msg[:300]}))
+        for _ in range(10):
+            try:
+                resp = page.goto(at[0], wait_until="domcontentloaded", timeout=45000)
+                break
+            except PWError as e:
+                if moved and site(moved[-1]) == site(url):  # a redirect within the site: open the next step
+                    at[0] = moved.pop()
+                    continue
+                msg = f"the page moved to another site: {moved[-1]}" if moved else str(e).splitlines()[0]
+                if "Download is starting" in msg:
+                    msg = "the address is a file download, not a page"
+                print(json.dumps({"error": msg[:300], **({"moved_to": moved[-1][:500]} if moved else {})}))
+                return
+        else:
+            print(json.dumps({"error": "too many redirects"}))
             return
         try:
             page.wait_for_load_state("networkidle", timeout=6000)
@@ -110,7 +133,7 @@ def main():
                 uniq.append({"text": t, "url": h[:500]})
         out = {"url": page.url, "status": resp.status if resp else None, "title": page.title()[:300],
                "text": text[:TEXT_MAX], "text_cut": len(text) > TEXT_MAX, "links": uniq[:LINKS_MAX],
-               "blocked": blocked}
+               "blocked": blocked, **({"moved_to": moved[-1][:500]} if moved else {})}  # it tried to leave after loading
         if want_json:
             out["json"] = captured[:JSON_MAX]
         browser.close()
