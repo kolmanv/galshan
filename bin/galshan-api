@@ -543,7 +543,8 @@ TOOLS = {"browse": browse, "shorten": shorten, "stats": link_stats}  # a new fea
 
 def mcp(caller, sites, req):
     """MCP over HTTP (JSON answers, no sessions): the tools are the caller's features, so each new feature is a tool."""
-    method, params, rid = req.get("method"), req.get("params") or {}, req.get("id")
+    method, params, rid = req.get("method"), req.get("params"), req.get("id")
+    params = params if isinstance(params, dict) else {}
     feats = {f["name"]: f for f in features(sites)["features"]}
     if method == "initialize":
         result = {"protocolVersion": params.get("protocolVersion", "2025-06-18"), "capabilities": {"tools": {}},
@@ -552,7 +553,7 @@ def mcp(caller, sites, req):
         result = {"tools": [{"name": n, "description": " ".join(str(f.get(k, "")) for k in ("summary", "how", "asks_owner", "limits")).strip(),
                              "inputSchema": f["input"]} for n, f in feats.items()]}
     elif method == "tools/call":
-        if not (tool := params.get("name") in feats and TOOLS.get(params["name"])):
+        if not (tool := isinstance(params.get("name"), str) and params["name"] in feats and TOOLS.get(params["name"])):
             return 200, {"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "unknown tool"}}
         args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
         code_, out = tool(caller, sites, args)

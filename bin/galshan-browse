@@ -87,7 +87,7 @@ def main():
             blocked["private"] += 1
             return r.abort("blockedbyclient")
         if stay and q.is_navigation_request() and q.frame.parent_frame is None:
-            return navigate(r, q)
+            return navigate(r, q) if q.frame == page.main_frame else r.abort("blockedbyclient")  # no pop-ups
         return r.continue_()
 
     def response(resp):
@@ -143,7 +143,7 @@ def main():
                 uniq.append({"text": t, "url": h[:500]})
         out = {"url": page.url, "status": resp.status if resp else None, "title": page.title()[:300],
                "text": text[:TEXT_MAX], "text_cut": len(text) > TEXT_MAX, "links": uniq[:LINKS_MAX],
-               "blocked": blocked, **({"moved_to": moved[-1][:500]} if moved else {})}  # it tried to leave after loading
+               "blocked": blocked, **({"moved_to": moved[-1][:500]} if moved and site(moved[-1]) != site(url) else {})}  # it tried to leave after loading
         if want_json:
             out["json"] = captured[:JSON_MAX]
         browser.close()
