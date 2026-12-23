@@ -312,6 +312,18 @@ def browse(caller, sites, req):
     return 200, out
 
 
+def forget(sites, req):
+    """The keeper removed or replaced a login: the session its pages saved goes too (the keeper's call, not MCP)."""
+    site = str(req.get("site") or "")
+    if "logins" not in sites or not SITE_RE.match(site) or site == "public":
+        return 400, {"error": "site: a login's name"}
+    try:
+        os.remove(os.path.expanduser(f"~/{site}.json"))
+    except FileNotFoundError:
+        pass
+    return 200, {"forgotten": site}
+
+
 # ---- short links (zip1.io) ---------------------------------------------------------------------------------------
 
 ZIP1 = "https://zip1.io"
@@ -591,7 +603,7 @@ class Handler(BaseHTTPRequestHandler):
         caller, sites = caller_of(self.headers.get("Authorization", ""))
         if not caller:
             return self.answer(401, {"error": "unknown key"})
-        if self.path not in ("/browse", "/shorten", "/stats", "/mcp"):
+        if self.path not in ("/browse", "/shorten", "/stats", "/mcp", "/forget"):
             return self.answer(404, {"error": "not found"})
         n = int(self.headers.get("Content-Length") or 0)
         if not 0 < n <= 10000:
@@ -605,6 +617,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.answer(*browse(caller, sites, req))
         if self.path == "/mcp":
             return self.answer(*mcp(caller, sites, req))
+        if self.path == "/forget":
+            return self.answer(*forget(sites, req))
         self.answer(*(shorten if self.path == "/shorten" else link_stats)(caller, sites, req))
 
     def log_message(self, *a):
