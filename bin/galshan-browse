@@ -2,7 +2,7 @@
 """Opens one page in a fresh headless Chromium and prints what it shows, then exits, so no browser stays in memory.
 
 Run by galshan-api as a browser user (galshan-public for public pages), never by hand as root. Reads one JSON request
-on stdin: {"url": "...", "json": false}. Prints one JSON answer: url (after redirects), status, title, text, links,
+on stdin: {"url": "...", "json": false, "site": "public", "login": {...}}. Prints one JSON answer: url (after redirects), status, title, text, links,
 and with "json": the JSON that the page itself loaded (fetch/XHR answers), which is often the cleanest form of the
 data. Read-only: every request that isn't GET or HEAD is blocked, and so are images, media and fonts (not needed to
 read, and they cost memory). Only http and https. The network rules (galshan.nft, the container firewall) keep this
@@ -51,19 +51,37 @@ def site(u):
         return ""
 
 
+def log_in(page, login, goal):
+    """Fill the site's login form and send it: the only form galshan ever sends, only on the login page's own site."""
+    goal[0] = login["page"]
+    try:
+        page.goto(login["page"], wait_until="domcontentloaded", timeout=45000)
+        pw = page.locator("input[type=password]:visible").first
+        pw.locator("xpath=ancestor::form[1]//input[@type='email' or @type='text' or not(@type)]").first.fill(login["user"], timeout=5000)
+        pw.fill(login["password"], timeout=5000)
+        goal.append("sending")  # the browser sends it and follows the answer itself (private networks stay blocked)
+        pw.press("Enter")
+        page.wait_for_load_state("networkidle", timeout=15000)
+    except PWError:
+        pass  # no form, or it never went quiet: the page then shows whether it worked (logged_in)
+    finally:
+        goal[1:] = []
+
+
 def main():
     req = json.loads(sys.stdin.read())
-    url, want_json = req["url"], bool(req.get("json"))
+    url, want_json, login = req["url"], bool(req.get("json")), req.get("login") or {}
+    state = os.path.expanduser(f"~/{req.get('site', 'public')}.json")  # a login's cookies, kept between pages (the site's own file)
     if not allowed_url(url):
         print(json.dumps({"error": "only public internet addresses (not this machine or the local network)"}))
         return
     blocked = {"writes": 0, "private": 0}
-    captured, moved, failed, target = [], [], [], url
+    captured, moved, failed, goal = [], [], [], [url]
     stay = os.environ.get("STAY_ON_SITE") == "1"  # the page may not take the browser to another site: "moved_to" instead
 
     def navigate(r, q):
         """The page itself, step by step: a redirect is never followed by the browser, so each step is checked."""
-        if site(q.url) != site(url):
+        if site(q.url) != site(goal[0]):
             moved.append(q.url)
             return r.abort("blockedbyclient")
         try:  # the whole answer comes into memory: a huge file can hit the container's limit (it then restarts)
@@ -73,12 +91,12 @@ def main():
             return r.abort()
         if 300 <= resp.status < 400 and resp.headers.get("location"):
             moved.append(urllib.parse.urljoin(q.url, resp.headers["location"]))
-            return r.abort("blockedbyclient")
+            return r.abort("aborted")  # no error page, which would cut off the next step
         return r.fulfill(response=resp)
 
     def route(r):
         q = r.request
-        if q.method not in ("GET", "HEAD"):
+        if q.method not in ("GET", "HEAD") and not (goal[-1] == "sending" and site(q.url) == site(goal[0])):
             blocked["writes"] += 1
             return r.abort("blockedbyclient")
         if q.resource_type in SKIP:
@@ -87,6 +105,8 @@ def main():
                 q.url.startswith("http") and not allowed_url(q.url)):
             blocked["private"] += 1
             return r.abort("blockedbyclient")
+        if goal[-1] == "sending":
+            return r.continue_()
         if stay and q.is_navigation_request():
             try:
                 f = q.frame
@@ -95,6 +115,18 @@ def main():
             if f.parent_frame is None:
                 return navigate(r, q) if f == page.main_frame else r.abort("blockedbyclient")  # no pop-ups
         return r.continue_()
+
+    def load(page, target):
+        """Open a page, following redirects within its site one step at a time -> the response, or why it failed."""
+        for _ in range(10):
+            try:
+                return page.goto(target, wait_until="domcontentloaded", timeout=45000)
+            except PWError as e:
+                if moved and site(moved[-1]) == site(goal[0]):  # a redirect within the site: open the next step
+                    target = moved.pop()
+                    continue
+                return f"the page moved to another site: {moved[-1]}" if moved else (failed or [str(e).splitlines()[0]])[-1]
+        return "too many redirects"
 
     def response(resp):
         if not want_json or len(captured) >= JSON_MAX:
@@ -114,25 +146,22 @@ def main():
         browser = p.chromium.launch(headless=True, args=["--no-sandbox", "--disable-dev-shm-usage",
                                                           "--disable-gpu", "--no-zygote", "--renderer-process-limit=2"])
         ctx = browser.new_context(accept_downloads=False, service_workers="block", locale="he-IL",
-                                  timezone_id=os.environ.get("TZ", "Asia/Jerusalem"))
+                                  timezone_id=os.environ.get("TZ", "Asia/Jerusalem"),
+                                  storage_state=state if login and os.path.exists(state) else None)
+        if login.get("cookies"):
+            ctx.add_cookies(login["cookies"])
         ctx.route("**/*", route)
         page = ctx.new_page()
         page.on("response", response)
-        for _ in range(10):
-            try:
-                resp = page.goto(target, wait_until="domcontentloaded", timeout=45000)
-                break
-            except PWError as e:
-                if moved and site(moved[-1]) == site(url):  # a redirect within the site: open the next step
-                    target = moved.pop()
-                    continue
-                msg = f"the page moved to another site: {moved[-1]}" if moved else (failed or [str(e).splitlines()[0]])[-1]
-                if "Download is starting" in msg:
-                    msg = "the address is a file download, not a page"
-                print(json.dumps({"error": msg[:300], **({"moved_to": moved[-1][:500]} if moved else {})}))
-                return
-        else:
-            print(json.dumps({"error": "too many redirects"}))
+        resp = load(page, url)
+        if not isinstance(resp, str) and login.get("password") and page.locator("input[type=password]:visible").count():
+            log_in(page, login, goal)  # the page asks to log in: once, then the page again
+            goal[0] = url
+            resp = load(page, url)
+        if isinstance(resp, str):
+            if "Download is starting" in resp:
+                resp = "the address is a file download, not a page"
+            print(json.dumps({"error": resp[:300], **({"moved_to": moved[-1][:500]} if moved else {})}))
             return
         try:
             page.wait_for_load_state("networkidle", timeout=6000)
@@ -152,6 +181,9 @@ def main():
                "blocked": blocked, **({"moved_to": moved[-1][:500]} if moved and site(moved[-1]) != site(url) else {})}  # it tried to leave after loading
         if want_json:
             out["json"] = captured[:JSON_MAX]
+        if login:
+            out["logged_in"] = not page.locator("input[type=password]:visible").count()
+            ctx.storage_state(path=state)
         browser.close()
     print(json.dumps(out, ensure_ascii=False))
 

@@ -66,7 +66,8 @@ def settings():
 
 S = settings()
 SITE_RE = re.compile(r"^[a-z0-9-]{1,20}$")
-PERMISSIONS = {"shorten"}           # words in a caller's sites list that allow a feature instead of a site
+PERMISSIONS = {"shorten", "logins"}  # words in a caller's sites list that allow a feature instead of a site
+                                     # ("logins": any site name, its login coming with each request, e.g. from a keeper)
 NAME_RE = re.compile(r"^[a-z0-9-]{1,30}$")
 BROWSERS = threading.BoundedSemaphore(int(S["MAX_BROWSERS"]))
 GUARD = int(S["GUARD_MINUTES"]) * 60
@@ -83,7 +84,7 @@ lock = threading.Lock()
 def caller_of(header):
     key = header[7:].strip() if header.startswith("Bearer ") else ""
     if key and S["CALLER_KEY"] and hmac.compare_digest(key, S["CALLER_KEY"]):  # one caller, public pages (a container)
-        return "assistant", {"public"}
+        return "assistant", {"public", "logins"}
     if not key or not os.path.exists(S["CALLERS"]):
         return None, None
     digest = hashlib.sha256(key.encode()).hexdigest()
@@ -277,7 +278,7 @@ def browse(caller, sites, req):
         return 503, {"error": "galshan is stopped by the owner"}
     if u.scheme not in ("http", "https") or not u.hostname or len(url) > 4000:
         return 400, {"error": "give a full http(s) address"}
-    if not SITE_RE.match(site) or site not in sites - PERMISSIONS:
+    if not SITE_RE.match(site) or site not in sites - PERMISSIONS and not ("logins" in sites and isinstance(req.get("login"), dict)):
         record(caller, site, host, "no-site", started)
         return 403, {"error": f"you may use only: {', '.join(sorted(sites - PERMISSIONS))}"}
     if site == "public" and guard_until.get(caller, 0) > time.time():
@@ -289,7 +290,7 @@ def browse(caller, sites, req):
         return 503, {"error": "galshan is busy; try again in a minute"}
     try:
         r = subprocess.run([S["BROWSE"]] if S["BROWSE_AS"] == "-" else ["sudo", "-n", "-u", f"galshan-{site}", S["BROWSE"]],
-                           input=json.dumps({"url": url, "json": bool(req.get("json"))}).encode(),
+                           input=json.dumps({"url": url, "json": bool(req.get("json")), "site": site, "login": req.get("login")}).encode(),
                            capture_output=True, timeout=100)
     except subprocess.TimeoutExpired:
         record(caller, site, host, "timeout", started)
