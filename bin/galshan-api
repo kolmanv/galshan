@@ -550,7 +550,7 @@ def mcp(caller, sites, req):
         result = {"protocolVersion": params.get("protocolVersion", "2025-06-18"), "capabilities": {"tools": {}},
                   "serverInfo": {"name": "galshan", "version": "1"}}
     elif method == "tools/list":
-        result = {"tools": [{"name": n, "description": " ".join(str(f.get(k, "")) for k in ("summary", "how", "asks_owner", "limits")).strip(),
+        result = {"tools": [{"name": n, "description": " ".join(str(f[k]) for k in ("summary", "how", "asks_owner", "limits") if f.get(k)),
                              "inputSchema": f["input"]} for n, f in feats.items()]}
     elif method == "tools/call":
         if not (tool := isinstance(params.get("name"), str) and params["name"] in feats and TOOLS.get(params["name"])):

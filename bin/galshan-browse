@@ -87,7 +87,11 @@ def main():
             blocked["private"] += 1
             return r.abort("blockedbyclient")
         if stay and q.is_navigation_request() and q.frame.parent_frame is None:
-            return navigate(r, q) if q.frame == page.main_frame else r.abort("blockedbyclient")  # no pop-ups
+            try:
+                main = q.frame == page.main_frame
+            except PWError:  # a pop-up's frame may not exist yet
+                main = False
+            return navigate(r, q) if main else r.abort("blockedbyclient")  # no pop-ups
         return r.continue_()
 
     def response(resp):
