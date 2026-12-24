@@ -53,7 +53,7 @@ def settings():
     s = {"LISTEN": "0.0.0.0:8790", "CALLERS": "/etc/galshan/callers", "TELEGRAM_ENV": "/etc/galshan/telegram.env",
          "STATE": "/var/lib/galshan", "LOG": "/var/log/galshan/requests.log", "GUARD_MINUTES": "30",
          "MAX_BROWSERS": "2", "DAILY_AT": "21:00", "BROWSE": "/opt/galshan/bin/galshan-browse", "CALLER_KEY": "",
-         "BROWSE_AS": ""}
+         "BROWSE_AS": "", "OWNER_KEY": ""}
     for path in ("/etc/galshan/galshan.env",):
         if os.path.exists(path):
             for line in open(path):
@@ -66,7 +66,7 @@ def settings():
 
 S = settings()
 SITE_RE = re.compile(r"^[a-z0-9-]{1,20}$")
-PERMISSIONS = {"shorten", "logins"}  # words in a caller's sites list that allow a feature instead of a site
+PERMISSIONS = {"shorten", "logins", "owner"}  # words in a caller's sites list that allow a feature instead of a site
                                      # ("logins": any site name, its login coming with each request, e.g. from a keeper)
 NAME_RE = re.compile(r"^[a-z0-9-]{1,30}$")
 BROWSERS = threading.BoundedSemaphore(int(S["MAX_BROWSERS"]))
@@ -85,6 +85,8 @@ def caller_of(header):
     key = header[7:].strip() if header.startswith("Bearer ") else ""
     if key and S["CALLER_KEY"] and hmac.compare_digest(key, S["CALLER_KEY"]):  # one caller, public pages (a container)
         return "assistant", {"public", "logins"}
+    if key and S["OWNER_KEY"] and hmac.compare_digest(key, S["OWNER_KEY"]):  # the owner's actions (OWNER), e.g. from a menu
+        return "owner", {"owner"}
     if not key or not os.path.exists(S["CALLERS"]):
         return None, None
     digest = hashlib.sha256(key.encode()).hexdigest()
@@ -548,7 +550,33 @@ def features(sites):
             "returns": "short_code, total_clicks, unique_clicks, creation_date, last_click, click_limit, "
                        "expiration_time, is_password_protected, top_countries, recent_clicks.",
             "limits": "30 a minute."})
+    if "owner" in sites:
+        f += [{"name": p[1:], "title": t, "method": m, "path": p, "summary": s} for p, (m, t, s, _) in OWNER.items()]
     return {"service": "galshan", "features": f}
+
+
+def owner_status():
+    day = [r for r in recent if r["t"] > time.time() - 86400]
+    return {"running": not os.path.exists(STOPPED), "pages_24h": len(day), "not_opened_24h": sum(r["status"] != "ok" for r in day)}
+
+
+def owner_log():
+    return [{"time": time.strftime("%d.%m %H:%M", time.localtime(r["t"])), **{k: r[k] for k in ("site", "host", "status")}}
+            for r in list(recent)[-10:]]
+
+
+def owner_run(on):
+    if on and os.path.exists(STOPPED):
+        os.remove(STOPPED)
+    elif not on:
+        open(STOPPED, "w").close()
+    return {"running": on}
+
+
+OWNER = {"/status": ("GET", "Status", "Running or stopped, pages in the last 24 hours", owner_status),  # the owner's key only
+         "/log": ("GET", "Recent pages", "The last 10 pages opened", owner_log),
+         "/stop": ("POST", "Stop", "Open no page until Start", lambda: owner_run(False)),
+         "/start": ("POST", "Start", "Open pages again", lambda: owner_run(True))}
 
 
 TOOLS = {"browse": browse, "shorten": shorten, "stats": link_stats}  # a new feature: add it here too
@@ -597,12 +625,22 @@ class Handler(BaseHTTPRequestHandler):
             return self.answer(401, {"error": "unknown key"})
         if self.path == "/features":
             return self.answer(200, features(sites))
-        self.answer(404, {"error": "not found"})
+        if not self.owner(sites, "GET"):
+            self.answer(404, {"error": "not found"})
+
+    def owner(self, sites, method):
+        """One of the owner's actions (OWNER), for the owner's key only -> whether it was one."""
+        if "owner" in sites and OWNER.get(self.path, ("",))[0] == method:
+            self.answer(200, OWNER[self.path][3]())
+            return True
+        return False
 
     def do_POST(self):
         caller, sites = caller_of(self.headers.get("Authorization", ""))
         if not caller:
             return self.answer(401, {"error": "unknown key"})
+        if self.owner(sites, "POST"):
+            return
         if self.path not in ("/browse", "/shorten", "/stats", "/mcp", "/forget"):
             return self.answer(404, {"error": "not found"})
         n = int(self.headers.get("Content-Length") or 0)
