@@ -1,6 +1,6 @@
 """Offline test of the websites and accounts behind a keeper: galshan-api with a fake keeper (/ask) and a fake browser.
 Run: python3 tests/test_accounts.py (no Docker, no network, no Chromium)."""
-import json, os, subprocess, sys, tempfile, threading, time, urllib.request, urllib.error
+import json, os, socket, subprocess, sys, tempfile, threading, time, urllib.request, urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 D, answers, asked = tempfile.mkdtemp(), [], []
 os.makedirs(f"{D}/state")
@@ -17,11 +17,24 @@ class Ask(BaseHTTPRequestHandler):
         if a == 429: self.send_response(429); self.end_headers(); return
         self.send_response(200); self.end_headers(); self.wfile.write(json.dumps({"choice": a}).encode())
 A = ThreadingHTTPServer(("127.0.0.1", 0), Ask); threading.Thread(target=A.serve_forever, daemon=True).start()
-env = {**os.environ, "LISTEN": "127.0.0.1:18790", "STATE": f"{D}/state", "LOG": f"{D}/req.log", "BROWSE": f"{D}/fakebrowse", "BROWSE_AS": "-",
+with socket.socket() as k:
+    k.bind(("127.0.0.1", 0))
+    PORT = k.getsockname()[1]
+env = {**os.environ, "LISTEN": f"127.0.0.1:{PORT}", "STATE": f"{D}/state", "LOG": f"{D}/req.log", "BROWSE": f"{D}/fakebrowse", "BROWSE_AS": "-",
        "CALLER_KEY": "AST", "OWNER_KEY": "OWN", "ASK": f"http://127.0.0.1:{A.server_port}/ask", "GUARD_MINUTES": "0", "HOME": f"{D}/state", "TELEGRAM_ENV": "/nonexistent"}
-P = subprocess.Popen([sys.executable, API, "serve"], env=env); time.sleep(1)
+def start(**more):
+    p = subprocess.Popen([sys.executable, API, "serve"], env={**env, **more})
+    for _ in range(50):
+        try:
+            urllib.request.urlopen(f"http://127.0.0.1:{PORT}/health", timeout=1)
+            return p
+        except OSError:
+            time.sleep(0.1)
+    p.terminate()
+    sys.exit("galshan-api didn't start")
+P = start()
 def call(key, method, path, body=None):
-    r = urllib.request.Request("http://127.0.0.1:18790" + path, None if body is None else json.dumps(body).encode(), method=method, headers={"Authorization": f"Bearer {key}"})
+    r = urllib.request.Request(f"http://127.0.0.1:{PORT}" + path, None if body is None else json.dumps(body).encode(), method=method, headers={"Authorization": f"Bearer {key}"})
     try:
         with urllib.request.urlopen(r, timeout=20) as x: return x.status, json.load(x)
     except urllib.error.HTTPError as e: return e.code, json.load(e)
@@ -30,40 +43,53 @@ def browse(url, **a):
     return json.loads(out["result"]["content"][0]["text"])
 res = []
 def check(n, ok): res.append(ok); print(("PASS " if ok else "FAIL ") + n)
-_, f = call("OWN", "GET", "/features"); names = [x["name"] for x in f["features"]]
-check("owner sees websites and sign-in actions, not account ones yet", "websites-add" in names and "accounts-cookies" in names and "accounts-remove" not in names)
-check("owner can't use the assistant's tools", call("OWN", "POST", "/browse", {"url": "https://a.example"})[0] == 403)
-_, tl = call("AST", "POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}); tools = {t["name"]: t for t in tl["result"]["tools"]}
-check("assistant tools: browse with account, accounts; no owner actions", "account" in tools["browse"]["inputSchema"]["properties"] and "accounts" in tools and "websites-add" not in tools)
-check("assistant can't call owner actions", call("AST", "POST", "/websites/add", {"site": "x.example"})[0] == 404)
-answers[:] = [1]; o = browse("https://news.example/a"); check("new site asks (Just once) -> read", o.get("got_site") == "public" and "news.example" in asked[-1][0]["title"] and asked[-1][1] == "Bearer OWN")
-answers[:] = [None]; o = browse("https://news.example/b"); check("asks again after Just once; no answer -> refused", "didn't allow" in o.get("error", ""))
-n = len(asked); o = browse("https://news.example/c"); check("refused for a while without asking", len(asked) == n and "didn't allow" in o.get("error", ""))
-answers[:] = [0]; o = browse("https://blog.example/"); check("Allow -> read and kept", o.get("got_site") == "public")
-n = len(asked); o = browse("https://blog.example/2"); check("allowed site: no question", len(asked) == n and o.get("status") == 200)
-answers[:] = [429]; o = browse("https://other.example/"); check("keeper busy -> busy", "busy" in o.get("error", ""))
-o = browse("https://blog.example/?u=https://evil.example/x"); check("embedded address on a new site refused", "evil.example" in o.get("error", ""))
-o = browse("https://blog.example/", login={"user": "x"}); check("assistant can't pass a login", "no login field" in o.get("error", ""))
-st, o = call("OWN", "POST", "/accounts/cookies", {"site": "shop.example", "name": "t-one", "cookies": "x\tTRUE\t/\tTRUE\t0\t_ga\t1"}); check("tracker-only cookies refused", st == 400 and "tracking" in o["error"])
-st, o = call("OWN", "POST", "/accounts/cookies", {"site": "shop.example", "name": "t-one", "cookies": ".shop.example\tTRUE\t/\tTRUE\t0\tsid\tSECRET1"}); check("cookies account saved", st == 200 and "t-one saved" in o["next"]["text"])
-st, o = call("OWN", "POST", "/accounts/password", {"site": "shop.example", "name": "t-two", "page": "https://evil.example/login", "user": "u", "password": "p"}); check("password page off-site refused", st == 400)
-st, o = call("OWN", "POST", "/accounts/password", {"site": "shop.example", "name": "t-two", "page": "https://shop.example/login", "user": "u", "password": "p"}); check("password account saved", st == 200)
-o = browse("https://shop.example/"); check("two accounts fit: must name one", "several accounts" in o.get("error", ""))
-o = browse("https://www.shop.example/x", account="t-one"); check("named account used, no question", o.get("got_site") == "t-one" and o.get("got_login"))
-o = browse("https://news.example/", account="t-one"); check("account off its site refused", "only for shop.example" in o.get("error", ""))
-_, acc = call("AST", "POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "accounts", "arguments": {}}}); t = acc["result"]["content"][0]["text"]
-check("accounts tool: names and sites, no secrets", "t-one" in t and "shop.example" in t and "SECRET1" not in t and '"p"' not in t)
-_, f = call("OWN", "GET", "/features"); fs = {x["name"]: x for x in f["features"]}
-check("account actions with the names as choices", fs["accounts-remove"]["input"]["properties"]["name"]["enum"] == ["t-one", "t-two"] and fs["accounts-password"]["input"]["properties"]["password"].get("x-secret"))
-check("blocked site can be unblocked", fs["websites-unblock"]["input"]["properties"]["site"]["enum"] == ["news.example"])
-open(f"{D}/state/t-one-aaaaaaaaaaaa.json", "w").write("{}")
-st, o = call("OWN", "POST", "/accounts/rename", {"name": "t-one", "new": "t-two"}); check("rename to a taken name refused", st == 400)
-st, o = call("OWN", "POST", "/accounts/rename", {"name": "t-one", "new": "work"}); check("rename -> old session gone", st == 200 and not os.path.exists(f"{D}/state/t-one-aaaaaaaaaaaa.json"))
-st, o = call("OWN", "POST", "/accounts/more", {"name": "work", "cookies": ".auth.example\tTRUE\t/\tTRUE\t0\tkc\tSECRET2"}); check("add another site's cookies", st == 200 and "auth.example" in o["next"]["text"])
-st, o = call("OWN", "POST", "/websites/add", {"site": "https://www.shop.example/x"}); check("add website (www and path folded)", st == 200 and "shop.example is allowed" in o["next"]["text"])
-st, o = call("OWN", "POST", "/websites/remove", {"site": "shop.example"}); check("remove website takes its accounts", "work" in o["next"]["text"] and "t-two" in o["next"]["text"])
-_, w = call("OWN", "GET", "/websites"); check("websites list", any("blog.example" in x for x in w) and not any("shop" in x for x in w))
-check("accounts file owner-only", oct(os.stat(f"{D}/state/accounts.json").st_mode & 0o777) == "0o600")
-st, o = call("OWN", "POST", "/websites/unblock", {"site": "news.example"}); answers[:] = [1]; o = browse("https://news.example/d"); check("unblocked site asks again", o.get("status") == 200)
-check("status still works", call("OWN", "GET", "/status")[1].get("running") is True)
-P.terminate(); print(f"\n{sum(res)}/{len(res)} passed"); sys.exit(not all(res))
+try:
+    _, f = call("OWN", "GET", "/features"); names = [x["name"] for x in f["features"]]
+    check("owner sees websites and sign-in actions, not account ones yet", "websites-add" in names and "accounts-cookies" in names and "accounts-remove" not in names)
+    check("owner can't use the assistant's tools", call("OWN", "POST", "/browse", {"url": "https://a.example"})[0] == 403)
+    _, tl = call("AST", "POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}); tools = {t["name"]: t for t in tl["result"]["tools"]}
+    check("assistant tools: browse with account, accounts; no owner actions", "account" in tools["browse"]["inputSchema"]["properties"] and "accounts" in tools and "websites-add" not in tools)
+    check("assistant can't call owner actions", call("AST", "POST", "/websites/add", {"site": "x.example"})[0] == 404)
+    answers[:] = [1]; o = browse("https://news.example/a"); check("new site asks (Just once) -> read", o.get("got_site") == "public" and "news.example" in asked[-1][0]["title"] and asked[-1][1] == "Bearer OWN")
+    answers[:] = [None]; o = browse("https://news.example/b"); check("asks again after Just once; no answer -> refused", "didn't allow" in o.get("error", ""))
+    n = len(asked); o = browse("https://news.example/c"); check("refused for a while without asking", len(asked) == n and "didn't allow" in o.get("error", ""))
+    answers[:] = [0]; o = browse("https://blog.example/"); check("Allow -> read and kept", o.get("got_site") == "public")
+    n = len(asked); o = browse("https://blog.example/2"); check("allowed site: no question", len(asked) == n and o.get("status") == 200)
+    answers[:] = [429]; o = browse("https://other.example/"); check("keeper busy -> busy", "busy" in o.get("error", ""))
+    o = browse("https://blog.example/?u=https://evil.example/x"); check("embedded address on a new site refused", "evil.example" in o.get("error", ""))
+    o = browse("https://blog.example/", login={"user": "x"}); check("assistant can't pass a login", "no login field" in o.get("error", ""))
+    st, o = call("OWN", "POST", "/accounts/cookies", {"site": "shop.example", "name": "t-one", "cookies": "x\tTRUE\t/\tTRUE\t0\t_ga\t1"}); check("tracker-only cookies refused", st == 400 and "tracking" in o["error"])
+    st, o = call("OWN", "POST", "/accounts/cookies", {"site": "shop.example", "name": "t-one", "cookies": ".shop.example\tTRUE\t/\tTRUE\t0\tsid\tSECRET1"}); check("cookies account saved", st == 200 and "t-one saved" in o["next"]["text"])
+    st, o = call("OWN", "POST", "/accounts/password", {"site": "shop.example", "name": "t-two", "page": "https://evil.example/login", "user": "u", "password": "p"}); check("password page off-site refused", st == 400)
+    st, o = call("OWN", "POST", "/accounts/password", {"site": "shop.example", "name": "t-two", "page": "https://shop.example/login", "user": "u", "password": "p"}); check("password account saved", st == 200)
+    o = browse("https://shop.example/"); check("two accounts fit: must name one", "several accounts" in o.get("error", ""))
+    o = browse("https://www.shop.example/x", account="t-one"); check("named account used, no question", o.get("got_site") == "t-one" and o.get("got_login"))
+    o = browse("https://news.example/", account="t-one"); check("account off its site refused", "only for shop.example" in o.get("error", ""))
+    _, acc = call("AST", "POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "accounts", "arguments": {}}}); t = acc["result"]["content"][0]["text"]
+    check("accounts tool: names and sites, no secrets", "t-one" in t and "shop.example" in t and "SECRET1" not in t and '"p"' not in t)
+    _, f = call("OWN", "GET", "/features"); fs = {x["name"]: x for x in f["features"]}
+    check("account actions with the names as choices", fs["accounts-remove"]["input"]["properties"]["name"]["enum"] == ["t-one", "t-two"] and fs["accounts-password"]["input"]["properties"]["password"].get("x-secret"))
+    check("blocked site can be unblocked", fs["websites-unblock"]["input"]["properties"]["site"]["enum"] == ["news.example"])
+    open(f"{D}/state/t-one-aaaaaaaaaaaa.json", "w").write("{}")
+    st, o = call("OWN", "POST", "/accounts/rename", {"name": "t-one", "new": "t-two"}); check("rename to a taken name refused", st == 400)
+    st, o = call("OWN", "POST", "/accounts/rename", {"name": "t-one", "new": "work"}); check("rename -> old session gone", st == 200 and not os.path.exists(f"{D}/state/t-one-aaaaaaaaaaaa.json"))
+    st, o = call("OWN", "POST", "/accounts/more", {"name": "work", "cookies": ".auth.example\tTRUE\t/\tTRUE\t0\tkc\tSECRET2"}); check("add another site's cookies", st == 200 and "auth.example" in o["next"]["text"])
+    st, o = call("OWN", "POST", "/websites/add", {"site": "https://www.shop.example/x"}); check("add website (www and path folded)", st == 200 and "shop.example is allowed" in o["next"]["text"])
+    st, o = call("OWN", "POST", "/websites/remove", {"site": "shop.example"}); check("remove website takes its accounts", "work" in o["next"]["text"] and "t-two" in o["next"]["text"])
+    _, w = call("OWN", "GET", "/websites"); check("websites list", any("blog.example" in x for x in w) and not any("shop" in x for x in w))
+    check("accounts file owner-only", oct(os.stat(f"{D}/state/accounts.json").st_mode & 0o777) == "0o600")
+    st, o = call("OWN", "POST", "/websites/unblock", {"site": "news.example"}); answers[:] = [1]; o = browse("https://news.example/d"); check("unblocked site asks again", o.get("status") == 200)
+    check("status still works", call("OWN", "GET", "/status")[1].get("running") is True)
+    o = browse("https://www.blog.example/x", site="t-one"); check("assistant's site= is ignored", o.get("got_site") == "public")
+    o = browse("https:\\\\evil.example\\x"); check("backslash address refused", "full http" in o.get("error", ""))
+    o = browse("https://blog.example/?u=https%253A%252F%252Fevil2.example"); check("percent-encoded embedded address refused", "evil2.example" in o.get("error", ""))
+    st, o = call("OWN", "POST", "/accounts/password", {"site": "solo.example", "name": "solo", "page": "https://solo.example/in", "user": "u", "password": "p"})
+    o = browse("https://solo.example/"); check("the one fitting account is used by itself", o.get("got_site") == "solo" and o.get("got_login"))
+    st, o = call("OWN", "POST", "/accounts/remove", {"name": "*"}); check("remove: unknown name refused", st == 400)
+    st, o = call("OWN", "POST", "/accounts/remove", {"name": "solo"}); check("remove account", st == 200 and "solo" not in call("AST", "GET", "/accounts")[1])
+    st, o = call("OWN", "POST", "/accounts/cookies", {"site": "x.example", "name": "bad", "cookies": ".x.example\tTRUE\t/\tTRUE\tabc\tsid\tv"}); check("bad cookie expiry refused, not a crash", st == 400)
+    P.terminate(); P.wait(); P = start(ASK="")
+    o = browse("https://brand-new.example/"); check("no keeper address: says it can't ask", "can't reach the keeper" in o.get("error", ""))
+finally:
+    P.terminate()
+print(f"\n{sum(res)}/{len(res)} passed"); sys.exit(not all(res))

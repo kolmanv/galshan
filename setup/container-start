@@ -4,12 +4,29 @@
 # own public address, if it has one (block it on the host, or bind host services to private addresses).
 set -e
 dns=$(awk '/^nameserver [0-9.]+$/ {printf "%s%s", sep, $2; sep=", "}' /etc/resolv.conf)  # e.g. 127.0.0.11 (Docker's)
+# ASK (the keeper's /ask): galshan's one private address, its port on the keeper's network (the subnet, so a keeper
+# restarted with a new address still answers). Its pages can reach it too, but it asks for the owner's key.
+ask=$(python3 - "${ASK:-}" <<'PY'
+import ipaddress, socket, struct, sys, urllib.parse
+u = urllib.parse.urlsplit(sys.argv[1])
+try:
+    ip = ipaddress.ip_address(socket.gethostbyname(u.hostname))
+except (OSError, TypeError, ValueError):
+    sys.exit()
+for line in open("/proc/net/route").readlines()[1:]:  # the container's own networks
+    f = line.split()
+    net = ipaddress.ip_network((socket.inet_ntoa(struct.pack("<L", int(f[1], 16))), socket.inet_ntoa(struct.pack("<L", int(f[7], 16)))), strict=False)
+    if net.prefixlen and ip in net:
+        print(f"meta skuid 10001 ip daddr {net} tcp dport {u.port or 80} accept")
+PY
+)
 nft -f - <<NFT
 table inet galshan {
   chain output {
     type filter hook output priority 0; policy accept;
     meta skuid 10001 ct state established,related accept
     meta skuid 10001 ip daddr { ${dns:-127.0.0.11} } meta l4proto { tcp, udp } ct original proto-dst 53 accept   # Docker's DNS moves port 53 before this hook
+    $ask
     meta skuid 10001 ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 } reject
     meta skuid 10001 ip6 daddr { ::1, ::ffff:0:0/96, fc00::/7, fe80::/10, ff00::/8 } reject
   }

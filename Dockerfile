@@ -9,6 +9,7 @@ RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends python3
  && /opt/galshan/venv/bin/playwright install --with-deps chromium && rm -rf /var/lib/apt/lists/* \
  && useradd --system --uid 10001 --create-home --home-dir /var/lib/galshan galshan && install -d -o galshan /var/log/galshan
 COPY bin/galshan-api bin/galshan-browse setup/container-start /opt/galshan/bin/
-ENV BROWSE_AS=- LISTEN=0.0.0.0:8790 HOME=/var/lib/galshan
+ENV BROWSE_AS=- LISTEN=0.0.0.0:8790 HOME=/var/lib/galshan GUARD_MINUTES=0
+# GUARD_MINUTES=0: the keeper's assistant asks for every new site instead (no Telegram bot here for the leak guard)
 ENTRYPOINT ["/opt/galshan/bin/container-start"]
 CMD ["/opt/galshan/bin/galshan-api", "serve"]

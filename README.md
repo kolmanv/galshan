@@ -112,7 +112,8 @@ The `Dockerfile` runs galshan for one assistant behind a keeper (tachles v2): `C
 `OWNER_KEY` the owner's actions, `ASK` the keeper's `/ask` address. The owner's websites and accounts live in
 `/var/lib/galshan/accounts.json` (keep that directory on a volume): a new website asks the owner through the keeper
 (Allow / Just once / Deny); an account (a password or cookies from the owner's browser) is used only on its own site,
-by itself when it is the only one there. The assistant's tools are `browse` (with `account`) and `accounts` (names and
+by itself when it is the only one there. Approval covers the address asked for (and any address written inside
+it); the page's own redirects and requests go on as in any browser. The assistant's tools are `browse` (with `account`) and `accounts` (names and
 sites, never secrets). The owner's actions (Websites, Add website, Sign in with a password or cookies, Add cookies,
 Rename, Remove, Unblock; Status, Recent pages, Stop, Start) are listed in `/features` with their inputs, and the keeper
 shows them as buttons. Test: `python3 tests/test_accounts.py`.
