@@ -328,7 +328,7 @@ def forget(sites, req):
     site = str(req.get("site") or "")
     if "owner" not in sites or not SITE_RE.match(site) or site == "public":
         return 400, {"error": "site: a login's name"}
-    for f in pathlib.Path(os.path.expanduser("~")).glob(f"{site}-*.json"):  # its sessions (galshan-browse names them)
+    for f in pathlib.Path(os.path.expanduser("~")).glob(f"{site}-{'?' * 12}.json"):  # its sessions (galshan-browse names them)
         f.unlink(missing_ok=True)
     return 200, {"forgotten": site}
 

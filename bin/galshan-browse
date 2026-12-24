@@ -60,7 +60,8 @@ def log_in(page, login, sending):
         if site(page.url) != site(login["page"]):  # it moved: the password goes only to the page the owner gave
             return
         pw = page.locator("input[type=password]:visible").first
-        pw.locator("xpath=ancestor::form[1]//input[@type='email' or @type='text' or not(@type)]").first.fill(login["user"], timeout=5000)
+        user = pw.locator("xpath=ancestor::form[1]//input[@type='email' or @type='text' or not(@type)]")  # no <form>: the page's own field
+        (user if user.count() else page.locator("input[type=email]:visible, input[type=text]:visible")).first.fill(login["user"], timeout=5000)
         pw.fill(login["password"], timeout=5000)
         sending.append(site(login["page"]))  # the browser sends it and follows the answer itself (private networks stay blocked)
         pw.press("Enter")
