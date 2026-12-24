@@ -291,10 +291,10 @@ def browse(caller, sites, req):
     if u.scheme not in ("http", "https") or not u.hostname or len(url) > 4000:
         return 400, {"error": "give a full http(s) address"}
     if "logins" in sites:  # a keeper's assistant: the owner's websites and accounts decide
-        err, site, login = gate(req)
-        if err:
-            record(caller, site or "public", host, "denied", started)
-            return 403, {"error": err}
+        if isinstance(g := gate(req), str):
+            record(caller, "public", host, "denied", started)
+            return 403, {"error": g}
+        site, login = g
         req = {**req, "login": login}
     if site == "public" and req.get("login"):
         return 403, {"error": "a login needs its own site name"}
@@ -336,7 +336,7 @@ def browse(caller, sites, req):
 # ---- the owner's websites and accounts (a keeper's assistant: "logins") ------------------------------------------
 
 ACCOUNTS = os.path.join(S["STATE"], "accounts.json")  # {"sites": [allowed websites], "logins": {name: {hosts, ...}}}
-EMBEDDED = re.compile(r"(?i)(?:https?:[/\\]+|(?<==)//)([^\s/\\?&#\"'<>]+)")  # an address inside an address
+EMBEDDED = re.compile(r"(?i)(?:https?:[/\\]*|(?<==)//)([^\s/\\?&#\"'<>]+)")  # an address inside an address (a bare host isn't caught)
 TRACKERS = ("_ga", "_gid", "_gat", "_gcl", "_fbp", "_fbc", "_hj", "_clck", "_clsk", "_uet", "_tt", "__utm", "_pk_", "_scid", "_rdt")
 HINT = 1800  # seconds after an account's page in which a new site's question names it
 denied, last_read, accounts_lock = {}, ["", 0], threading.Lock()  # host -> until when the owner's Deny holds; the last account read
@@ -352,7 +352,7 @@ def accounts():
 def change(fn):
     """One change at a time -> fn(accounts)'s answer; written whole (owner-only), then renamed into place."""
     with accounts_lock:
-        a = accounts()
+        a = json.load(open(ACCOUNTS)) if os.path.exists(ACCOUNTS) else {"sites": [], "logins": {}}  # unreadable: fail, never overwrite
         out = fn(a)
         with open(ACCOUNTS + ".tmp", "w", opener=lambda p, f: os.open(p, f, 0o600)) as f:
             json.dump(a, f)
@@ -377,55 +377,64 @@ def on_site(host, login):
     return any(host == h or host.endswith("." + h) for h in login["hosts"])
 
 
+def allow(h):
+    change(lambda a: a.update(sites=sorted({*a["sites"], h})))
+
+
 def ask_keeper(title, options):
-    """The owner's answer through the keeper -> the index chosen, None (no answer), "busy" or "unreachable"."""
+    """The owner's answer through the keeper -> the index chosen, None (no answer), or why it couldn't ask."""
     try:
         req = urllib.request.Request(S["ASK"], json.dumps({"title": title, "options": options}).encode(),
                                      {"Authorization": f"Bearer {S['OWNER_KEY']}", "Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=150) as r:
             return json.load(r).get("choice")
     except urllib.error.HTTPError as e:
-        return "busy" if e.code == 429 else "unreachable"
-    except (OSError, ValueError):
-        return "unreachable"
+        if e.code == 429:
+            return "busy asking the owner; try again in a minute"
+    except (OSError, ValueError, AttributeError):
+        pass
+    return "can't reach the keeper to ask the owner"
 
 
 def gate(req):
     """A page on a website the owner hasn't allowed asks the owner first; an account adds its login, on its own site
-    only -> (why not, or None; the browser site: "public" or the account; the login)."""
+    only -> why not, or (the browser site: "public" or the account; the login)."""
     url, name, a = str(req.get("url") or ""), str(req.get("account") or ""), accounts()
     host, L, unq = host_of(url), a["logins"], urllib.parse.unquote
-    if not host or "\\" in url:  # a browser may read such an address as another site
-        return "give a full http(s) address", None, None
+    if not re.fullmatch(r"[a-z0-9._:-]+", host) or "\\" in url:  # a browser may read such an address as another site
+        return "give a full http(s) address"
     if "login" in req:  # only the owner adds a login, never the assistant
-        return "there is no login field: name an account (the accounts tool lists them)", None, None
-    inner = {host_of("https://" + h) for h in EMBEDDED.findall(unq(unq(url.partition("//")[2])))} - {host, ""}
+        return "there is no login field: name an account (the accounts tool lists them)"
+    s = url.partition("//")[2]
+    while (d := unq(s)) != s:  # decoded until it stays the same
+        s = d
+    inner = {host_of("https://" + h) for h in EMBEDDED.findall(s)} - {host, ""}
     if new := sorted(h for h in inner if h not in a["sites"] and not any(on_site(h, x) for x in L.values())):
-        return f"the address carries an address on {new[0]}: open that one directly (a new site asks the owner)", None, None  # else a redirect could carry data there
+        return f"the address carries an address on {new[0]}: open that one directly (a new site asks the owner)"  # else a redirect could carry data there
     fit = sorted(k for k, x in L.items() if on_site(host, x))
     if not name and len(fit) > 1:
-        return f"several accounts fit {host}: {', '.join(fit)}; name one in account", None, None
+        return f"several accounts fit {host}: {', '.join(fit)}; name one in account"
     name = name or (fit[0] if fit else "")
     if name:  # adding the account was the owner's OK for its site
         if not (login := L.get(name)):
-            return f"no account called {name}; the accounts tool lists them", None, None
+            return f"no account called {name}; the accounts tool lists them"
         if not on_site(host, login):
-            return f"the {name} account is only for {', '.join(login['hosts'])}", None, None
+            return f"the {name} account is only for {', '.join(login['hosts'])}"
         last_read[:] = [name, time.time()]
-        return None, name, {k: login[k] for k in ("page", "user", "password", "cookies") if k in login}
+        return name, {k: login[k] for k in ("page", "user", "password", "cookies") if k in login}
     if host in a["sites"]:
-        return None, "public", None
+        return "public", None
     if denied.get(host, 0) > time.time():
-        return "the owner didn't allow this site", None, None
+        return "the owner didn't allow this site"
     hint = f" (it just read {last_read[0]})" if time.time() - last_read[1] < HINT else ""  # the page read may be what makes it ask
     choice = ask_keeper(f"Your assistant wants to read {host}{hint}", ["Allow this site", "Just once", "Deny"])
-    if choice in ("busy", "unreachable"):
-        return {"busy": "busy asking the owner; try again in a minute", "unreachable": "can't reach the keeper to ask the owner"}[choice], None, None
+    if isinstance(choice, str):
+        return choice
     if choice == 0:
-        change(lambda a: a.update(sites=sorted({*a["sites"], host})))
+        allow(host)
     elif choice != 1:  # Deny: an hour; no answer: 10 minutes, so an away owner isn't asked again and again
         denied[host] = time.time() + (3600 if choice == 2 else 600)
-    return (None, "public", None) if choice in (0, 1) else ("the owner didn't allow this site", None, None)
+    return ("public", None) if choice in (0, 1) else "the owner didn't allow this site"
 
 
 def forget_session(name):
@@ -438,8 +447,9 @@ def cookies_of(text):
     """cookies.txt lines or a JSON list from a browser extension -> the browser's cookie form, all of them (the owner
     picked what to export: the site, and its sign-in site if it signs in elsewhere)."""
     try:
+        j = json.loads(text)
         rows = [(c["domain"], c.get("path", "/"), c.get("secure", False), c.get("expirationDate", c.get("expires", -1)), c["name"], c["value"], c.get("httpOnly", False))
-                for c in json.loads(text)]
+                for c in (j.get("cookies", j) if isinstance(j, dict) else j)]  # a list, or {"cookies": [...]} (Playwright)
     except (ValueError, TypeError, KeyError):
         rows = [(f[0].removeprefix("#HttpOnly_"), f[2], f[3] == "TRUE", f[4], f[5], f[6], f[0].startswith("#HttpOnly_"))
                 for line in text.splitlines() if len(f := line.strip().split("\t")) == 7 and (not line.startswith("#") or line.startswith("#HttpOnly_"))]
@@ -517,8 +527,13 @@ def rename(r):
     old, new = str(r.get("name") or ""), str(r.get("new") or "").strip().lower()
     if not re.fullmatch(r"[a-z0-9-]{1,20}", new) or new == "public":
         return refused("new: letters, digits or -, up to 20, e.g. work-2")
-    if err := change(lambda a: "no such account" if old not in a["logins"] else f"{new} is taken" if new in a["logins"] else
-                     a.update(logins={(new if k == old else k): v for k, v in a["logins"].items()})):
+    def go(a):
+        if old not in a["logins"]:
+            return "no such account"
+        if new in a["logins"]:
+            return f"{new} is taken"
+        a["logins"] = {(new if k == old else k): v for k, v in a["logins"].items()}
+    if err := change(go):
         return refused(err)
     forget_session(old)  # its session is kept by name: the new name starts a new one
     return said(f"Account {old} is now {new}.")
@@ -547,7 +562,7 @@ def remove_site(r):
 def add_site(r):
     if not (h := site_of(str(r.get("site") or ""))):
         return refused("site: an address like news.example.com")
-    change(lambda a: a.update(sites=sorted({*a["sites"], h})))
+    allow(h)
     denied.pop(h, None)
     return said(f"{h} is allowed. To read it as you, sign in with a password or cookies.")
 
@@ -559,12 +574,12 @@ def unblock(r):
 
 def websites(_):
     a, now = accounts(), time.time()
-    return 200, ([f"✓ {h}" for h in a["sites"]] + [f"🔑 {k}: {', '.join(v['hosts'])}" for k, v in sorted(a["logins"].items())]
-                 + [f"⛔ {h} (blocked for now)" for h, t in sorted(list(denied.items())) if t > now]) or "No websites yet: a new one asks you first."
+    return said("\n".join([f"✓ {h}" for h in a["sites"]] + [f"🔑 {k}: {', '.join(v['hosts'])}" for k, v in sorted(a["logins"].items())]
+                          + [f"⛔ {h} (blocked for now)" for h, t in sorted(list(denied.items())) if t > now]) or "No websites yet: a new one asks you first.")
 
 
 def accounts_tool(caller, sites, req):
-    return 200, {k: v["hosts"] for k, v in sorted(accounts()["logins"].items())} or {"accounts": "none yet: the owner adds them"}
+    return 200, {"accounts": {k: v["hosts"] for k, v in sorted(accounts()["logins"].items())}}  # {} until the owner adds one
 
 
 # ---- short links (zip1.io) ---------------------------------------------------------------------------------------

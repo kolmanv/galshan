@@ -1,6 +1,6 @@
 """Offline test of the websites and accounts behind a keeper: galshan-api with a fake keeper (/ask) and a fake browser.
 Run: python3 tests/test_accounts.py (no Docker, no network, no Chromium)."""
-import json, os, socket, subprocess, sys, tempfile, threading, time, urllib.request, urllib.error
+import json, os, shutil, socket, subprocess, sys, tempfile, threading, time, urllib.request, urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 D, answers, asked = tempfile.mkdtemp(), [], []
 os.makedirs(f"{D}/state")
@@ -76,7 +76,7 @@ try:
     st, o = call("OWN", "POST", "/accounts/more", {"name": "work", "cookies": ".auth.example\tTRUE\t/\tTRUE\t0\tkc\tSECRET2"}); check("add another site's cookies", st == 200 and "auth.example" in o["next"]["text"])
     st, o = call("OWN", "POST", "/websites/add", {"site": "https://www.shop.example/x"}); check("add website (www and path folded)", st == 200 and "shop.example is allowed" in o["next"]["text"])
     st, o = call("OWN", "POST", "/websites/remove", {"site": "shop.example"}); check("remove website takes its accounts", "work" in o["next"]["text"] and "t-two" in o["next"]["text"])
-    _, w = call("OWN", "GET", "/websites"); check("websites list", any("blog.example" in x for x in w) and not any("shop" in x for x in w))
+    _, w = call("OWN", "GET", "/websites"); w = w["next"]["text"]; check("websites list", "blog.example" in w and "shop" not in w)
     check("accounts file owner-only", oct(os.stat(f"{D}/state/accounts.json").st_mode & 0o777) == "0o600")
     st, o = call("OWN", "POST", "/websites/unblock", {"site": "news.example"}); answers[:] = [1]; o = browse("https://news.example/d"); check("unblocked site asks again", o.get("status") == 200)
     check("status still works", call("OWN", "GET", "/status")[1].get("running") is True)
@@ -86,10 +86,15 @@ try:
     st, o = call("OWN", "POST", "/accounts/password", {"site": "solo.example", "name": "solo", "page": "https://solo.example/in", "user": "u", "password": "p"})
     o = browse("https://solo.example/"); check("the one fitting account is used by itself", o.get("got_site") == "solo" and o.get("got_login"))
     st, o = call("OWN", "POST", "/accounts/remove", {"name": "*"}); check("remove: unknown name refused", st == 400)
-    st, o = call("OWN", "POST", "/accounts/remove", {"name": "solo"}); check("remove account", st == 200 and "solo" not in call("AST", "GET", "/accounts")[1])
+    st, o = call("OWN", "POST", "/accounts/remove", {"name": "solo"}); check("remove account", st == 200 and "solo" not in call("AST", "GET", "/accounts")[1]["accounts"])
     st, o = call("OWN", "POST", "/accounts/cookies", {"site": "x.example", "name": "bad", "cookies": ".x.example\tTRUE\t/\tTRUE\tabc\tsid\tv"}); check("bad cookie expiry refused, not a crash", st == 400)
+    o = browse("https://blog.example/?u=https%25253A%25252F%25252Fevil3.example"); check("3 times encoded embedded address refused", "evil3.example" in o.get("error", ""))
+    o = browse("https://blog.example/?u=https:evil4.example"); check("embedded address without // refused", "evil4.example" in o.get("error", ""))
+    o = browse("https://news.example%20(allowed)/"); check("odd host text refused", "full http" in o.get("error", ""))
+    st, o = call("OWN", "POST", "/accounts/cookies", {"site": "pw.example", "name": "pw", "cookies": json.dumps({"cookies": [{"domain": ".pw.example", "name": "sid", "value": "v"}]})}); check("Playwright cookie export accepted", st == 200)
     P.terminate(); P.wait(); P = start(ASK="")
     o = browse("https://brand-new.example/"); check("no keeper address: says it can't ask", "can't reach the keeper" in o.get("error", ""))
 finally:
     P.terminate()
+    shutil.rmtree(D, ignore_errors=True)
 print(f"\n{sum(res)}/{len(res)} passed"); sys.exit(not all(res))

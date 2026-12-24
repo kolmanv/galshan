@@ -7,17 +7,23 @@ dns=$(awk '/^nameserver [0-9.]+$/ {printf "%s%s", sep, $2; sep=", "}' /etc/resol
 # ASK (the keeper's /ask): galshan's one private address, its port on the keeper's network (the subnet, so a keeper
 # restarted with a new address still answers). Its pages can reach it too, but it asks for the owner's key.
 ask=$(python3 - "${ASK:-}" <<'PY'
-import ipaddress, socket, struct, sys, urllib.parse
+import ipaddress, socket, struct, sys, time, urllib.parse
 u = urllib.parse.urlsplit(sys.argv[1])
-try:
-    ip = ipaddress.ip_address(socket.gethostbyname(u.hostname))
-except (OSError, TypeError, ValueError):
-    sys.exit()
+for _ in range(30):  # at boot the keeper may not be up yet
+    try:
+        ip, port = ipaddress.ip_address(socket.gethostbyname(u.hostname)), u.port or {"https": 443}.get(u.scheme, 80)
+        break
+    except (TypeError, ValueError):  # no ASK (standalone), or a bad one
+        sys.exit()
+    except OSError:
+        time.sleep(2)
+else:
+    sys.exit("galshan: can't find the keeper (ASK): a new website can't ask the owner")
 for line in open("/proc/net/route").readlines()[1:]:  # the container's own networks
     f = line.split()
     net = ipaddress.ip_network((socket.inet_ntoa(struct.pack("<L", int(f[1], 16))), socket.inet_ntoa(struct.pack("<L", int(f[7], 16)))), strict=False)
     if net.prefixlen and ip in net:
-        print(f"meta skuid 10001 ip daddr {net} tcp dport {u.port or 80} accept")
+        print(f"meta skuid 10001 ip daddr {net} tcp dport {port} accept")
 PY
 )
 nft -f - <<NFT
