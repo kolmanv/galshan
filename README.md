@@ -16,8 +16,8 @@ change.
   any browser, to any public site, and redirects are followed; `moved_to` says where the page ended.
 - **Away from home.** The browser users can reach the public internet only: never the machine itself, the local
   network, or any private address (network rules for every request, redirects included, plus a check of the address asked for).
-- **One Linux user per site.** Public pages run as `galshan-public`, which has no logins at all. Sites with a login
-  (planned) each get their own user, so one site's cookies are never visible to another.
+- **One Linux user per site.** Public pages run as `galshan-public`, which has no logins at all. Logins (the
+  container's API) share its one browser user; each login keeps its session in its own file.
 - **Leak guard.** For `GUARD_MINUTES` after an assistant read a protected site, its public pages need the owner's
   Allow on Telegram. Otherwise an assistant fooled by what it read could carry it off in a web address
   (`https://example.com/?q=<what it read>`), which read-only rules alone don't stop.

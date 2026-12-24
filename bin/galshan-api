@@ -171,11 +171,16 @@ def ask_owner(caller, host, site=None, question=None, what="page"):
     return allowed
 
 
+def day_stats():
+    """Pages in the last 24 hours, and how many of them weren't opened."""
+    day = [r for r in list(recent) if r["t"] > time.time() - 86400]  # a copy: browse threads append meanwhile
+    return len(day), sum(r["status"] != "ok" for r in day)
+
+
 def status_text():
-    now = time.time()
-    day = [r for r in recent if r["t"] > now - 86400]
+    now, (n, bad) = time.time(), day_stats()
     lines = [("⏸ Stopped: nothing is opened until /start." if os.path.exists(STOPPED) else "▶️ Running."),
-             f"Last 24 h: {len(day)} pages, {sum(r['status'] != 'ok' for r in day)} not opened."]
+             f"Last 24 h: {n} pages, {bad} not opened."]
     for c, until in guard_until.items():
         if until > now:
             lines.append(f"Leak guard on for {code(c)} until {time.strftime('%H:%M', time.localtime(until))}.")
@@ -282,7 +287,8 @@ def browse(caller, sites, req):
         return 400, {"error": "give a full http(s) address"}
     if site == "public" and req.get("login"):
         return 403, {"error": "a login needs its own site name"}
-    if not SITE_RE.match(site) or site not in sites - PERMISSIONS and not ("logins" in sites and isinstance(req.get("login"), dict)):
+    named = site in sites - PERMISSIONS or "logins" in sites and isinstance(req.get("login"), dict) and S["BROWSE_AS"] == "-"  # logins: the container's one browser user
+    if not SITE_RE.match(site) or not named:
         record(caller, site, host, "no-site", started)
         return 403, {"error": f"you may use only: {', '.join(sorted(sites - PERMISSIONS))}"}
     if site == "public" and guard_until.get(caller, 0) > time.time():
@@ -319,7 +325,7 @@ def browse(caller, sites, req):
 def forget(sites, req):
     """The keeper removed or replaced a login: the session its pages saved goes too (the keeper's call, not MCP)."""
     site = str(req.get("site") or "")
-    if "logins" not in sites or not SITE_RE.match(site) or site == "public":
+    if "owner" not in sites or not SITE_RE.match(site) or site == "public":
         return 400, {"error": "site: a login's name"}
     try:
         os.remove(os.path.expanduser(f"~/{site}.json"))
@@ -558,8 +564,8 @@ def features(sites):
 
 
 def owner_status():
-    day = [r for r in recent if r["t"] > time.time() - 86400]
-    return {"running": not os.path.exists(STOPPED), "pages_24h": len(day), "not_opened_24h": sum(r["status"] != "ok" for r in day)}
+    n, bad = day_stats()
+    return {"running": not os.path.exists(STOPPED), "pages_24h": n, "not_opened_24h": bad}
 
 
 def owner_log():
@@ -577,7 +583,7 @@ def owner_run(on):
 
 OWNER = {"/status": ("GET", "Status", "Running or stopped, pages in the last 24 hours", owner_status),  # the owner's key only
          "/log": ("GET", "Recent pages", "The last 10 pages opened", owner_log),
-         "/stop": ("POST", "Stop", "Open no page until Start", lambda: owner_run(False)),
+         "/stop": ("POST", "Stop", "Open no page until Start or a restart", lambda: owner_run(False)),
          "/start": ("POST", "Start", "Open pages again", lambda: owner_run(True))}
 
 
