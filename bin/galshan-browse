@@ -52,21 +52,20 @@ def site(u):
         return ""
 
 
-def log_in(page, login, goal):
+def log_in(page, login, sending):
     """Fill the site's login form and send it: the only form galshan ever sends, only on the login page's own site."""
-    goal[0] = login["page"]
     try:
         page.goto(login["page"], wait_until="domcontentloaded", timeout=45000)
         pw = page.locator("input[type=password]:visible").first
         pw.locator("xpath=ancestor::form[1]//input[@type='email' or @type='text' or not(@type)]").first.fill(login["user"], timeout=5000)
         pw.fill(login["password"], timeout=5000)
-        goal.append("sending")  # the browser sends it and follows the answer itself (private networks stay blocked)
+        sending.append(site(login["page"]))  # the browser sends it and follows the answer itself (private networks stay blocked)
         pw.press("Enter")
         page.wait_for_load_state("networkidle", timeout=15000)
     except PWError:
         pass  # no form, or it never went quiet: the page then shows whether it worked (logged_in)
     finally:
-        goal[1:] = []
+        sending.clear()
 
 
 def main():
@@ -77,11 +76,11 @@ def main():
         print(json.dumps({"error": "only public internet addresses (not this machine or the local network)"}))
         return
     blocked = {"forms": 0, "private": 0}
-    captured, goal = [], [url]
+    captured, sending = [], []  # sending: the site galshan's own login form goes to, while it does
 
     def route(r):
         q = r.request
-        if q.method not in ("GET", "HEAD") and q.is_navigation_request() and not (goal[-1] == "sending" and site(q.url) == site(goal[0])):
+        if q.method not in ("GET", "HEAD") and q.is_navigation_request() and not (sending and site(q.url) == sending[0]):
             blocked["forms"] += 1  # the whole page sending a form: never, but galshan's own login
             return r.abort("blockedbyclient")
         if q.resource_type in SKIP:
@@ -133,8 +132,7 @@ def main():
         page.on("response", response)
         resp = load(page, url)
         if not isinstance(resp, str) and login.get("password") and page.locator("input[type=password]:visible").count():
-            log_in(page, login, goal)  # the page asks to log in: once, then the page again
-            goal[0] = url
+            log_in(page, login, sending)  # the page asks to log in: once, then the page again
             resp = load(page, url)
         if isinstance(resp, str):
             if "Download is starting" in resp:

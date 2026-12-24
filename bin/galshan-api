@@ -280,6 +280,8 @@ def browse(caller, sites, req):
         return 503, {"error": "galshan is stopped by the owner"}
     if u.scheme not in ("http", "https") or not u.hostname or len(url) > 4000:
         return 400, {"error": "give a full http(s) address"}
+    if site == "public" and req.get("login"):
+        return 403, {"error": "a login needs its own site name"}
     if not SITE_RE.match(site) or site not in sites - PERMISSIONS and not ("logins" in sites and isinstance(req.get("login"), dict)):
         record(caller, site, host, "no-site", started)
         return 403, {"error": f"you may use only: {', '.join(sorted(sites - PERMISSIONS))}"}
@@ -644,7 +646,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path not in ("/browse", "/shorten", "/stats", "/mcp", "/forget"):
             return self.answer(404, {"error": "not found"})
         n = int(self.headers.get("Content-Length") or 0)
-        if not 0 < n <= 10000:
+        if not 0 < n <= 300000:  # a login's cookies can be large
             return self.answer(400, {"error": "send a small JSON body"})
         try:
             req = json.loads(self.rfile.read(n))
