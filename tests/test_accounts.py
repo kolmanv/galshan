@@ -92,6 +92,11 @@ try:
     o = browse("https://blog.example/?u=https:evil4.example"); check("embedded address without // refused", "evil4.example" in o.get("error", ""))
     o = browse("https://news.example%20(allowed)/"); check("odd host text refused", "full http" in o.get("error", ""))
     st, o = call("OWN", "POST", "/accounts/cookies", {"site": "pw.example", "name": "pw", "cookies": json.dumps({"cookies": [{"domain": ".pw.example", "name": "sid", "value": "v"}]})}); check("Playwright cookie export accepted", st == 200)
+    o = browse("https://faß.example/"); check("IDNA ß refused, not read as fass", "full http" in o.get("error", ""))
+    st, o = call("OWN", "POST", "/accounts/password", {"site": "np.example", "name": "np", "page": "https://np.example/in", "user": "u", "password": ""}); check("empty password refused", st == 400 and "password" in o["error"])
+    acc = f"{D}/state/accounts.json"; good = open(acc).read(); open(acc, "w").write("{broken")
+    st, o = call("OWN", "POST", "/websites/add", {"site": "z.example"}); check("broken accounts file: error, not overwritten", st == 500 and open(acc).read() == "{broken")
+    open(acc, "w").write(good)
     P.terminate(); P.wait(); P = start(ASK="")
     o = browse("https://brand-new.example/"); check("no keeper address: says it can't ask", "can't reach the keeper" in o.get("error", ""))
 finally:

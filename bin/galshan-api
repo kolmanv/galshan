@@ -298,7 +298,7 @@ def browse(caller, sites, req):
         req = {**req, "login": login}
     if site == "public" and req.get("login"):
         return 403, {"error": "a login needs its own site name"}
-    named = site in sites - PERMISSIONS or "logins" in sites and isinstance(req.get("login"), dict) and S["BROWSE_AS"] == "-"  # logins: the container's one browser user
+    named = site in sites - PERMISSIONS or "logins" in sites and S["BROWSE_AS"] == "-"  # logins: the container's one browser user
     if not SITE_RE.match(site) or not named:
         record(caller, site, host, "no-site", started)
         return 403, {"error": f"you may use only: {', '.join(sorted(sites - PERMISSIONS))}"}
@@ -352,7 +352,7 @@ def accounts():
 def change(fn):
     """One change at a time -> fn(accounts)'s answer; written whole (owner-only), then renamed into place."""
     with accounts_lock:
-        a = json.load(open(ACCOUNTS)) if os.path.exists(ACCOUNTS) else {"sites": [], "logins": {}}  # unreadable: fail, never overwrite
+        a = json.load(open(ACCOUNTS)) if os.path.exists(ACCOUNTS) else accounts()  # unreadable: fail, never overwrite
         out = fn(a)
         with open(ACCOUNTS + ".tmp", "w", opener=lambda p, f: os.open(p, f, 0o600)) as f:
             json.dump(a, f)
@@ -363,7 +363,10 @@ def change(fn):
 def host_of(url):
     """The site name the browser uses: www. and Unicode folded (a look-alike shows as xn--...); "" if it can't be read."""
     try:
-        return (urllib.parse.urlsplit(url).hostname or "").removeprefix("www.").encode("idna").decode()
+        h = urllib.parse.urlsplit(url).hostname or ""
+        if re.search("[ßς\u200c\u200d]", h):  # Python's IDNA folds these (ß -> ss); the browser keeps them: another site
+            return ""
+        return h.removeprefix("www.").encode("idna").decode()
     except (UnicodeError, ValueError):
         return ""
 
@@ -387,13 +390,12 @@ def ask_keeper(title, options):
         req = urllib.request.Request(S["ASK"], json.dumps({"title": title, "options": options}).encode(),
                                      {"Authorization": f"Bearer {S['OWNER_KEY']}", "Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=150) as r:
-            return json.load(r).get("choice")
+            c = json.load(r).get("choice")
+            return c if c is None or type(c) is int else "the keeper's answer wasn't a choice"
     except urllib.error.HTTPError as e:
-        if e.code == 429:
-            return "busy asking the owner; try again in a minute"
+        return "busy asking the owner; try again in a minute" if e.code == 429 else "can't reach the keeper to ask the owner"
     except (OSError, ValueError, AttributeError):
-        pass
-    return "can't reach the keeper to ask the owner"
+        return "can't reach the keeper to ask the owner"
 
 
 def gate(req):
@@ -431,7 +433,10 @@ def gate(req):
     if isinstance(choice, str):
         return choice
     if choice == 0:
-        allow(host)
+        try:
+            allow(host)
+        except (OSError, ValueError):
+            return "can't save the website: the accounts file is broken"
     elif choice != 1:  # Deny: an hour; no answer: 10 minutes, so an away owner isn't asked again and again
         denied[host] = time.time() + (3600 if choice == 2 else 600)
     return ("public", None) if choice in (0, 1) else "the owner didn't allow this site"
@@ -453,17 +458,16 @@ def cookies_of(text):
     except (ValueError, TypeError, KeyError):
         rows = [(f[0].removeprefix("#HttpOnly_"), f[2], f[3] == "TRUE", f[4], f[5], f[6], f[0].startswith("#HttpOnly_"))
                 for line in text.splitlines() if len(f := line.strip().split("\t")) == 7 and (not line.startswith("#") or line.startswith("#HttpOnly_"))]
-    return [{"name": n, "value": v, "domain": d, "path": pa or "/", "secure": bool(se), "httpOnly": bool(ho), "expires": float(ex) if float(ex or 0) > 0 else -1}
-            for d, pa, se, ex, n, v, ho in rows if d]
+    try:
+        return [{"name": n, "value": v, "domain": d, "path": pa or "/", "secure": bool(se), "httpOnly": bool(ho), "expires": float(ex) if float(ex or 0) > 0 else -1}
+                for d, pa, se, ex, n, v, ho in rows if d]
+    except (ValueError, TypeError):  # e.g. an expiry that isn't a number
+        return []
 
 
 def cookies(text):
     """The owner's cookies -> the list, or why they won't do."""
-    try:
-        cs = cookies_of(str(text))
-    except (ValueError, TypeError):  # e.g. an expiry that isn't a number
-        cs = []
-    if not cs:
+    if not (cs := cookies_of(str(text))):
         return "no cookies in that: send the cookies.txt or JSON file the extension gives"
     if all(c["name"].startswith(TRACKERS) for c in cs):
         return (f"only tracking cookies ({', '.join(sorted({c['name'] for c in cs})[:4])}), no login: export while logged in, "
@@ -489,8 +493,7 @@ def sign_in(r, entry):
         return refused("site: an address like example.com")
     if not re.fullmatch(r"[a-z0-9-]{1,20}", n) or n == "public":
         return refused("name: letters, digits or -, up to 20, e.g. work")
-    entry = entry(h) if callable(entry) else entry
-    if isinstance(entry, str):
+    if isinstance(entry := entry(h), str):
         return refused(entry)
     if len(json.dumps(entry)) > MAX_LOGIN:  # it goes with every page read
         return refused(TOO_MANY)
@@ -502,9 +505,15 @@ def sign_in(r, entry):
 
 
 def password_login(r):
-    page = str(r.get("page") or "").strip()
-    return sign_in(r, lambda h: {"page": page, "user": str(r.get("user") or ""), "password": str(r.get("password") or "")}
-                   if page.startswith("https://") and on_site(host_of(page), {"hosts": [h]}) else f"page: the login page's full https:// address on {h}")
+    page, pw = str(r.get("page") or "").strip(), str(r.get("password") or "")
+
+    def entry(h):
+        if not pw:
+            return "password: required"
+        if not (page.startswith("https://") and on_site(host_of(page), {"hosts": [h]})):
+            return f"page: the login page's full https:// address on {h}"
+        return {"page": page, "user": str(r.get("user") or ""), "password": pw}
+    return sign_in(r, entry)
 
 
 def more_cookies(r):
@@ -854,7 +863,7 @@ def owner_actions():
                   "page": text("The login page's full address, starting with https://"), "user": text("The username"),
                   "password": text("The password", **{"x-secret": True})}, password_login),
                  ("POST", "/accounts/cookies", "Sign in with cookies", "Your assistant reads the site as you", {**site, **name, **file},
-                  lambda r: sign_in(r, c if isinstance(c := cookies(r.get("cookies") or ""), str) else {"cookies": c}))]
+                  lambda r: sign_in(r, lambda h: c if isinstance(c := cookies(r.get("cookies") or ""), str) else {"cookies": c}))]
         acts += [("POST", "/accounts/more", "Add cookies", "Another site's cookies for an account that signs in there",
                   {"name": text("Which account?", enum=names), **file}, more_cookies),
                  ("POST", "/accounts/rename", "Rename account", "A new name for an account", {"name": text("Which account?", enum=names),
@@ -923,7 +932,10 @@ class Handler(BaseHTTPRequestHandler):
         acts = owner_actions() if "owner" in sites else {}
         if acts.get(path, ("",))[0] != method:
             return False
-        self.answer(*acts[path][4](req))
+        try:
+            self.answer(*acts[path][4](req))
+        except (OSError, ValueError) as e:
+            self.answer(500, {"error": f"the accounts file can't be changed ({type(e).__name__})"})
         return True
 
     def do_POST(self):
