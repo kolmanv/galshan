@@ -56,6 +56,8 @@ def log_in(page, login, sending):
     """Fill the site's login form and send it: the only form galshan ever sends, only on the login page's own site."""
     try:
         page.goto(login["page"], wait_until="domcontentloaded", timeout=45000)
+        if site(page.url) != site(login["page"]):  # it moved: the password goes only to the page the owner gave
+            return
         pw = page.locator("input[type=password]:visible").first
         pw.locator("xpath=ancestor::form[1]//input[@type='email' or @type='text' or not(@type)]").first.fill(login["user"], timeout=5000)
         pw.fill(login["password"], timeout=5000)
@@ -125,7 +127,7 @@ def main():
         ctx = browser.new_context(accept_downloads=False, service_workers="block", locale="he-IL",
                                   timezone_id=os.environ.get("TZ", "Asia/Jerusalem"),
                                   storage_state=state if login and os.path.exists(state) else None)
-        if login.get("cookies"):
+        if login.get("cookies") and not os.path.exists(state):  # later, the session's own (fresher) cookies
             ctx.add_cookies(login["cookies"])
         ctx.route("**/*", route)
         page = ctx.new_page()
@@ -159,7 +161,8 @@ def main():
             out["json"] = captured[:JSON_MAX]
         if login:
             out["logged_in"] = page.url.startswith("http") and not page.locator("input[type=password]:visible").count()
-            ctx.storage_state(path=state)
+            ctx.storage_state(path=f"{state}.{os.getpid()}")  # two reads at once: each file whole
+            os.replace(f"{state}.{os.getpid()}", state)
         browser.close()
     print(json.dumps(out, ensure_ascii=False))
 

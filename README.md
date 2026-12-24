@@ -15,7 +15,7 @@ change.
   step), whatever the assistant was talked into. The page's own requests (scripts, beacons, sign-in steps) go as in
   any browser, to any public site, and redirects are followed; `moved_to` says where the page ended.
 - **Away from home.** The browser users can reach the public internet only: never the machine itself, the local
-  network, or any private address (network rules plus a check before each request).
+  network, or any private address (network rules for every request, redirects included, plus a check of the address asked for).
 - **One Linux user per site.** Public pages run as `galshan-public`, which has no logins at all. Sites with a login
   (planned) each get their own user, so one site's cookies are never visible to another.
 - **Leak guard.** For `GUARD_MINUTES` after an assistant read a protected site, its public pages need the owner's
