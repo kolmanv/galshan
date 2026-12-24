@@ -499,7 +499,7 @@ def features(sites):
         f.append({
             "name": "browse", "method": "POST", "path": "/browse",
             "summary": "Open a web page in a real headless browser (JavaScript runs) and get its text and links.",
-            "how": "Send the address. Read-only: forms and posts are blocked, and only public addresses open.",
+            "how": "Send the address. galshan only opens it (no clicks or forms), and only public addresses open.",
             "input": {"type": "object", "properties": {
                 "url": {"type": "string", "description": "Full http(s) address"},
                 "site": {"type": "string", "enum": browse_sites, "description": "Which browser user; default public"},

@@ -11,8 +11,9 @@ change.
 
 - **No AI on the browsing side.** Page text is untrusted: it may carry instructions aimed at the assistant. galshan
   never acts on page text; it only fetches.
-- **Read-only, enforced.** Every request that isn't GET or HEAD is blocked, so a page can't be made to submit a form
-  or post anything, whatever the assistant was talked into.
+- **Opens, never acts.** galshan opens the address it is given and never clicks or sends a form (but its own login
+  step), whatever the assistant was talked into. The page's own requests (scripts, beacons, sign-in steps) go as in
+  any browser, to any public site, and redirects are followed; `moved_to` says where the page ended.
 - **Away from home.** The browser users can reach the public internet only: never the machine itself, the local
   network, or any private address (network rules plus a check before each request).
 - **One Linux user per site.** Public pages run as `galshan-public`, which has no logins at all. Sites with a login

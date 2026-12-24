@@ -4,8 +4,9 @@
 Run by galshan-api as a browser user (galshan-public for public pages), never by hand as root. Reads one JSON request
 on stdin: {"url": "...", "json": false, "site": "public", "login": {...}}. Prints one JSON answer: url (after redirects), status, title, text, links,
 and with "json": the JSON that the page itself loaded (fetch/XHR answers), which is often the cleanest form of the
-data. Read-only: every request that isn't GET or HEAD is blocked, and so are images, media and fonts (not needed to
-read, and they cost memory). Only http and https. The network rules (galshan.nft, the container firewall) keep this
+data. It only opens the page: it never clicks or sends a form (but its own login step); the page's own requests
+(scripts, beacons, sign-in steps) go as in any browser, to any public site. Images, media and fonts are skipped (not
+needed to read, and they cost memory). Redirects are followed; moved_to says where the page ended if on another site. Only http and https. The network rules (galshan.nft, the container firewall) keep this
 user away from local and private addresses; the checks here are a second layer.
 """
 import ipaddress
@@ -75,29 +76,13 @@ def main():
     if not allowed_url(url):
         print(json.dumps({"error": "only public internet addresses (not this machine or the local network)"}))
         return
-    blocked = {"writes": 0, "private": 0}
-    captured, moved, failed, goal = [], [], [], [url]
-    stay = os.environ.get("STAY_ON_SITE") == "1"  # the page may not take the browser to another site: "moved_to" instead
-
-    def navigate(r, q):
-        """The page itself, step by step: a redirect is never followed by the browser, so each step is checked."""
-        if site(q.url) != site(goal[0]):
-            moved.append(q.url)
-            return r.abort("blockedbyclient")
-        try:  # the whole answer comes into memory: a huge file can hit the container's limit (it then restarts)
-            resp = r.fetch(max_redirects=0)
-        except PWError as e:  # keep the reason (no such site, refused...): the browser would only say "failed"
-            failed.append(str(e).splitlines()[0])
-            return r.abort()
-        if 300 <= resp.status < 400 and resp.headers.get("location"):
-            moved.append(urllib.parse.urljoin(q.url, resp.headers["location"]))
-            return r.abort("aborted")  # no error page, which would cut off the next step
-        return r.fulfill(response=resp)
+    blocked = {"forms": 0, "private": 0}
+    captured, goal = [], [url]
 
     def route(r):
         q = r.request
-        if q.method not in ("GET", "HEAD") and not (goal[-1] == "sending" and site(q.url) == site(goal[0])):
-            blocked["writes"] += 1
+        if q.method not in ("GET", "HEAD") and q.is_navigation_request() and not (goal[-1] == "sending" and site(q.url) == site(goal[0])):
+            blocked["forms"] += 1  # the whole page sending a form: never, but galshan's own login
             return r.abort("blockedbyclient")
         if q.resource_type in SKIP:
             return r.abort("blockedbyclient")
@@ -105,28 +90,21 @@ def main():
                 q.url.startswith("http") and not allowed_url(q.url)):
             blocked["private"] += 1
             return r.abort("blockedbyclient")
-        if goal[-1] == "sending":
-            return r.continue_()
-        if stay and q.is_navigation_request():
+        if q.is_navigation_request():
             try:
                 f = q.frame
             except PWError:  # a pop-up's frame may not exist yet
                 return r.abort("blockedbyclient")
-            if f.parent_frame is None:
-                return navigate(r, q) if f == page.main_frame else r.abort("blockedbyclient")  # no pop-ups
+            if f.parent_frame is None and f != page.main_frame:  # no pop-ups
+                return r.abort("blockedbyclient")
         return r.continue_()
 
     def load(page, target):
-        """Open a page, following redirects within its site one step at a time -> the response, or why it failed."""
-        for _ in range(10):
-            try:
-                return page.goto(target, wait_until="domcontentloaded", timeout=45000)
-            except PWError as e:
-                if moved and site(moved[-1]) == site(goal[0]):  # a redirect within the site: open the next step
-                    target = moved.pop()
-                    continue
-                return f"the page moved to another site: {moved[-1]}" if moved else (failed or [str(e).splitlines()[0]])[-1]
-        return "too many redirects"
+        """Open a page (the browser follows its redirects) -> the response, or why it failed."""
+        try:
+            return page.goto(target, wait_until="domcontentloaded", timeout=45000)
+        except PWError as e:
+            return str(e).splitlines()[0]
 
     def response(resp):
         if not want_json or len(captured) >= JSON_MAX:
@@ -161,7 +139,7 @@ def main():
         if isinstance(resp, str):
             if "Download is starting" in resp:
                 resp = "the address is a file download, not a page"
-            print(json.dumps({"error": resp[:300], **({"moved_to": moved[-1][:500]} if moved else {})}))
+            print(json.dumps({"error": resp[:300]}))
             return
         try:
             page.wait_for_load_state("networkidle", timeout=6000)
@@ -178,11 +156,11 @@ def main():
                 uniq.append({"text": t, "url": h[:500]})
         out = {"url": page.url, "status": resp.status if resp else None, "title": page.title()[:300],
                "text": text[:TEXT_MAX], "text_cut": len(text) > TEXT_MAX, "links": uniq[:LINKS_MAX],
-               "blocked": blocked, **({"moved_to": moved[-1][:500]} if moved and site(moved[-1]) != site(url) else {})}  # it tried to leave after loading
+               "blocked": blocked, **({"moved_to": page.url[:500]} if site(page.url) != site(url) else {})}  # it ended on another site
         if want_json:
             out["json"] = captured[:JSON_MAX]
         if login:
-            out["logged_in"] = not page.locator("input[type=password]:visible").count()
+            out["logged_in"] = page.url.startswith("http") and not page.locator("input[type=password]:visible").count()
             ctx.storage_state(path=state)
         browser.close()
     print(json.dumps(out, ensure_ascii=False))
