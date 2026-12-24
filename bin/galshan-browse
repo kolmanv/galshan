@@ -9,6 +9,7 @@ data. It only opens the page: it never clicks or sends a form (but its own login
 needed to read, and they cost memory). Redirects are followed; moved_to says where the page ended if on another site. Only http and https. The network rules (galshan.nft, the container firewall) keep this
 user away from local and private addresses; the checks here are a second layer.
 """
+import hashlib
 import ipaddress
 import json
 import os
@@ -73,7 +74,8 @@ def log_in(page, login, sending):
 def main():
     req = json.loads(sys.stdin.read())
     url, want_json, login = req["url"], bool(req.get("json")), req.get("login") or {}
-    state = os.path.expanduser(f"~/{req.get('site', 'public')}.json")  # a login's cookies, kept between pages (the site's own file)
+    key = hashlib.sha256(json.dumps(login, sort_keys=True).encode()).hexdigest()[:12]  # a changed login never loads an old session
+    state = os.path.expanduser(f"~/{req.get('site', 'public')}-{key}.json")  # a login's cookies, kept between pages
     if not allowed_url(url):
         print(json.dumps({"error": "only public internet addresses (not this machine or the local network)"}))
         return

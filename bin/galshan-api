@@ -37,6 +37,7 @@ import html
 import ipaddress
 import json
 import os
+import pathlib
 import re
 import secrets
 import subprocess
@@ -327,10 +328,8 @@ def forget(sites, req):
     site = str(req.get("site") or "")
     if "owner" not in sites or not SITE_RE.match(site) or site == "public":
         return 400, {"error": "site: a login's name"}
-    try:
-        os.remove(os.path.expanduser(f"~/{site}.json"))
-    except FileNotFoundError:
-        pass
+    for f in pathlib.Path(os.path.expanduser("~")).glob(f"{site}-*.json"):  # its sessions (galshan-browse names them)
+        f.unlink(missing_ok=True)
     return 200, {"forgotten": site}
 
 
@@ -574,10 +573,7 @@ def owner_log():
 
 
 def owner_run(on):
-    if on and os.path.exists(STOPPED):
-        os.remove(STOPPED)
-    elif not on:
-        open(STOPPED, "w").close()
+    pathlib.Path(STOPPED).unlink(missing_ok=True) if on else pathlib.Path(STOPPED).touch()
     return {"running": on}
 
 
