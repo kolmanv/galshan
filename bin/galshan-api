@@ -24,6 +24,10 @@ Rules it enforces, whatever the caller asks:
 - The owner's Telegram bot (no AI): Allow/Deny buttons, alerts, a daily summary, /status /log /stop /start. It never
   shows page text, full addresses or tappable links: only site names and host names.
 
+In a container behind a keeper (CALLER_KEY, OWNER_KEY, ASK): the owner's websites and accounts live here
+(STATE/accounts.json); a new website asks the owner through the keeper (ASK: its /ask address); the owner manages
+them with the owner's actions listed in /features (the keeper shows them as buttons).
+
 Settings: /etc/galshan/galshan.env (KEY=value lines) or the environment: LISTEN (default 0.0.0.0:8790), CALLERS
 (/etc/galshan/callers: "<name> <sha256 of key> <sites>" lines), TELEGRAM_ENV (/etc/galshan/telegram.env with
 TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID), STATE (/var/lib/galshan), LOG (/var/log/galshan/requests.log),
@@ -54,7 +58,7 @@ def settings():
     s = {"LISTEN": "0.0.0.0:8790", "CALLERS": "/etc/galshan/callers", "TELEGRAM_ENV": "/etc/galshan/telegram.env",
          "STATE": "/var/lib/galshan", "LOG": "/var/log/galshan/requests.log", "GUARD_MINUTES": "30",
          "MAX_BROWSERS": "2", "DAILY_AT": "21:00", "BROWSE": "/opt/galshan/bin/galshan-browse", "CALLER_KEY": "",
-         "BROWSE_AS": "", "OWNER_KEY": ""}
+         "BROWSE_AS": "", "OWNER_KEY": "", "ASK": ""}
     for path in ("/etc/galshan/galshan.env",):
         if os.path.exists(path):
             for line in open(path):
@@ -68,7 +72,7 @@ def settings():
 S = settings()
 SITE_RE = re.compile(r"^[a-z0-9-]{1,20}$")
 PERMISSIONS = {"shorten", "logins", "owner"}  # words in a caller's sites list that allow a feature instead of a site
-                                     # ("logins": any site name, its login coming with each request, e.g. from a keeper)
+                                     # ("logins": the owner's websites and accounts decide, a keeper's assistant)
 NAME_RE = re.compile(r"^[a-z0-9-]{1,30}$")
 BROWSERS = threading.BoundedSemaphore(int(S["MAX_BROWSERS"]))
 GUARD = int(S["GUARD_MINUTES"]) * 60
@@ -286,6 +290,12 @@ def browse(caller, sites, req):
         return 503, {"error": "galshan is stopped by the owner"}
     if u.scheme not in ("http", "https") or not u.hostname or len(url) > 4000:
         return 400, {"error": "give a full http(s) address"}
+    if "logins" in sites:  # a keeper's assistant: the owner's websites and accounts decide
+        err, site, login = gate(req)
+        if err:
+            record(caller, site or "public", host, "denied", started)
+            return 403, {"error": err}
+        req = {**req, "login": login}
     if site == "public" and req.get("login"):
         return 403, {"error": "a login needs its own site name"}
     named = site in sites - PERMISSIONS or "logins" in sites and isinstance(req.get("login"), dict) and S["BROWSE_AS"] == "-"  # logins: the container's one browser user
@@ -323,14 +333,218 @@ def browse(caller, sites, req):
     return 200, out
 
 
-def forget(sites, req):
-    """The keeper removed or replaced a login: the session its pages saved goes too (the keeper's call, not MCP)."""
-    site = str(req.get("site") or "")
-    if "owner" not in sites or not SITE_RE.match(site) or site == "public":
-        return 400, {"error": "site: a login's name"}
-    for f in pathlib.Path(os.path.expanduser("~")).glob(f"{site}-{'?' * 12}.json"):  # its sessions (galshan-browse names them)
+# ---- the owner's websites and accounts (a keeper's assistant: "logins") ------------------------------------------
+
+ACCOUNTS = os.path.join(S["STATE"], "accounts.json")  # {"sites": [allowed websites], "logins": {name: {hosts, ...}}}
+EMBEDDED = re.compile(r"(?i)(?:https?:[/\\]+|(?<==)//)([^\s/\\?&#\"'<>]+)")  # an address inside an address
+TRACKERS = ("_ga", "_gid", "_gat", "_gcl", "_fbp", "_fbc", "_hj", "_clck", "_clsk", "_uet", "_tt", "__utm", "_pk_", "_scid", "_rdt")
+denied, last_read, accounts_lock = {}, ["", 0], threading.Lock()  # host -> until when the owner's Deny holds; the last account read
+
+
+def accounts():
+    try:
+        return json.load(open(ACCOUNTS))
+    except (OSError, ValueError):
+        return {"sites": [], "logins": {}}
+
+
+def change(fn):
+    """One change at a time -> fn(accounts)'s answer; written whole (owner-only), then renamed into place."""
+    with accounts_lock:
+        a = accounts()
+        out = fn(a)
+        with open(ACCOUNTS + ".tmp", "w", opener=lambda p, f: os.open(p, f, 0o600)) as f:
+            json.dump(a, f)
+        os.replace(ACCOUNTS + ".tmp", ACCOUNTS)
+        return out
+
+
+def host_of(url):
+    """The site name the browser uses: www. and Unicode folded (a look-alike shows as xn--...); "" if it can't be read."""
+    try:
+        return (urllib.parse.urlsplit(url).hostname or "").removeprefix("www.").encode("idna").decode()
+    except (UnicodeError, ValueError):
+        return ""
+
+
+def site_of(text):
+    t = text.strip()
+    return "" if " " in t else host_of(t if "://" in t else "https://" + t)
+
+
+def on_site(host, login):
+    return any(host == h or host.endswith("." + h) for h in login["hosts"])
+
+
+def ask_keeper(title, options):
+    """The owner's answer through the keeper -> the index chosen, None (no answer, or none possible) or "busy"."""
+    req = urllib.request.Request(S["ASK"], json.dumps({"title": title, "options": options}).encode(),
+                                 {"Authorization": f"Bearer {S['OWNER_KEY']}", "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=150) as r:
+            return json.load(r).get("choice")
+    except urllib.error.HTTPError as e:
+        return "busy" if e.code == 429 else None
+    except (OSError, ValueError):
+        return None
+
+
+def gate(req):
+    """A page on a website the owner hasn't allowed asks the owner first; an account adds its login, on its own site
+    only -> (why not, or None; the browser site: "public" or the account; the login)."""
+    url, name, a = str(req.get("url") or ""), str(req.get("account") or ""), accounts()
+    host, L, unq = host_of(url), a["logins"], urllib.parse.unquote
+    if not host or "\\" in url:  # a browser may read such an address as another site
+        return "give a full http(s) address", None, None
+    if "login" in req:  # only the owner adds a login, never the assistant
+        return "there is no login field: name an account (the accounts tool lists them)", None, None
+    inner = {host_of("https://" + h) for h in EMBEDDED.findall(unq(unq(url.partition("//")[2])))} - {host, ""}
+    if new := sorted(h for h in inner if h not in a["sites"] and not any(on_site(h, x) for x in L.values())):
+        return f"the address carries an address on {new[0]}: open that one directly (a new site asks the owner)", None, None  # else a redirect could carry data there
+    if not name and len(fit := sorted(k for k, x in L.items() if on_site(host, x))) > 1:
+        return f"several accounts fit {host}: {', '.join(fit)}; name one in account", None, None
+    name = name or (fit[0] if fit else "")
+    if name:  # adding the account was the owner's OK for its site
+        if not (login := L.get(name)):
+            return f"no account called {name}; the accounts tool lists them", None, None
+        if not on_site(host, login):
+            return f"the {name} account is only for {', '.join(login['hosts'])}", None, None
+        last_read[:] = [name, time.time()]
+        return None, name, {k: login[k] for k in ("page", "user", "password", "cookies") if k in login}
+    if host in a["sites"]:
+        return None, "public", None
+    if denied.get(host, 0) > time.time():
+        return "the owner didn't allow this site", None, None
+    hint = f" (it just read {last_read[0]})" if time.time() - last_read[1] < 1800 else ""  # the page read may be what makes it ask
+    choice = ask_keeper(f"Your assistant wants to read {host}{hint}", ["Allow this site", "Just once", "Deny"])
+    if choice == "busy":
+        return "busy asking the owner; try again in a minute", None, None
+    if choice == 0:
+        change(lambda a: a.update(sites=sorted({*a["sites"], host})))
+    elif choice != 1:  # Deny: an hour; no answer: 10 minutes, so an away owner isn't asked again and again
+        denied[host] = time.time() + (3600 if choice == 2 else 600)
+    return (None, "public", None) if choice in (0, 1) else ("the owner didn't allow this site", None, None)
+
+
+def forget_session(name):
+    """The session an account's pages saved goes with it, so a removed or replaced login leaves nothing behind."""
+    for f in pathlib.Path(os.path.expanduser("~")).glob(f"{name}-{'?' * 12}.json"):  # galshan-browse names them
         f.unlink(missing_ok=True)
-    return 200, {"forgotten": site}
+
+
+def cookies_of(text):
+    """cookies.txt lines or a JSON list from a browser extension -> the browser's cookie form, all of them (the owner
+    picked what to export: the site, and its sign-in site if it signs in elsewhere)."""
+    try:
+        rows = [(c["domain"], c.get("path", "/"), c.get("secure", False), c.get("expirationDate", c.get("expires", -1)), c["name"], c["value"], c.get("httpOnly", False))
+                for c in json.loads(text)]
+    except (ValueError, TypeError, KeyError):
+        rows = [(f[0].removeprefix("#HttpOnly_"), f[2], f[3] == "TRUE", f[4], f[5], f[6], f[0].startswith("#HttpOnly_"))
+                for line in text.splitlines() if len(f := line.strip().split("\t")) == 7 and (not line.startswith("#") or line.startswith("#HttpOnly_"))]
+    return [{"name": n, "value": v, "domain": d, "path": pa or "/", "secure": bool(se), "httpOnly": bool(ho), "expires": float(ex) if float(ex or 0) > 0 else -1}
+            for d, pa, se, ex, n, v, ho in rows if d]
+
+
+def cookies(text):
+    """The owner's cookies -> the list, or why they won't do."""
+    if not (cs := cookies_of(str(text))):
+        return "no cookies in that: send the cookies.txt or JSON file the extension gives"
+    if all(c["name"].startswith(TRACKERS) for c in cs):
+        return (f"only tracking cookies ({', '.join(sorted({c['name'] for c in cs})[:4])}), no login: export while logged in, "
+                "on the site's own tab (and then its sign-in site's)")
+    return cs
+
+
+def said(text):
+    return 200, {"next": {"text": text}}  # the keeper shows the text
+
+
+def refused(text):
+    return 400, {"error": text}
+
+
+def sign_in(r, entry):
+    """A new account, or the same name again (new password or cookies): the old session goes."""
+    h, n = site_of(str(r.get("site") or "")), str(r.get("name") or "").strip().lower()
+    if not h:
+        return refused("site: an address like example.com")
+    if not re.fullmatch(r"[a-z0-9-]{1,20}", n) or n == "public":
+        return refused("name: letters, digits or -, up to 20, e.g. work")
+    if isinstance(entry, str):
+        return refused(entry)
+    if callable(entry) and isinstance(entry := entry(h), str):
+        return refused(entry)
+    if len(json.dumps(entry)) > 250000:  # it goes with every page read
+        return refused("too many cookies: export only this site's (and its sign-in site's)")
+    change(lambda a: a["logins"].update({n: {"hosts": [h], **entry}}))
+    forget_session(n)
+    on = sorted({c["domain"].lstrip(".") for c in entry.get("cookies", [])})
+    return said(f"Account {n} saved for {h}" + (f" (cookies of {', '.join(on)})" if on else "") + ": your assistant can read its pages as you."
+                + (" If it signs in on another site, use Add cookies for that site's too." if on else ""))
+
+
+def password_login(r):
+    page = str(r.get("page") or "").strip()
+    return sign_in(r, lambda h: {"page": page, "user": str(r.get("user") or ""), "password": str(r.get("password") or "")}
+                   if page.startswith("https://") and on_site(host_of(page), {"hosts": [h]}) else f"page: the login page's full https:// address on {h}")
+
+
+def more_cookies(r):
+    n, cs = str(r.get("name") or ""), cookies(r.get("cookies") or "")
+    if isinstance(cs, str):
+        return refused(cs)
+    if not change(lambda a: n in a["logins"] and a["logins"][n].update(cookies=a["logins"][n].get("cookies", []) + cs) is None):
+        return refused(f"no account called {n}")
+    forget_session(n)
+    return said(f"Account {n} now has cookies of {', '.join(sorted({c['domain'].lstrip('.') for c in cs}))} too.")
+
+
+def rename(r):
+    old, new = str(r.get("name") or ""), str(r.get("new") or "").strip().lower()
+    if not re.fullmatch(r"[a-z0-9-]{1,20}", new) or new == "public":
+        return refused("new: letters, digits or -, up to 20, e.g. work-2")
+    if err := change(lambda a: "no such account" if old not in a["logins"] else f"{new} is taken" if new in a["logins"] else
+                     a.update(logins={(new if k == old else k): v for k, v in a["logins"].items()})):
+        return refused(err)
+    forget_session(old)  # its session is kept by name: the new name starts a new one
+    return said(f"Account {old} is now {new}.")
+
+
+def remove(r):
+    n = str(r.get("name") or "")
+    change(lambda a: a["logins"].pop(n, None))
+    forget_session(n)
+    return said(f"Account {n} removed: its password or cookies are gone.")
+
+
+def remove_site(r):
+    h = str(r.get("site") or "")
+
+    def go(a):
+        gone = sorted(k for k, v in a["logins"].items() if h in v["hosts"])  # a website goes with its accounts
+        a.update(sites=[x for x in a["sites"] if x != h], logins={k: v for k, v in a["logins"].items() if k not in gone})
+        return gone
+    for k in (gone := change(go)):
+        forget_session(k)
+    return said(f"{h} isn't allowed any more: it asks you again." + (f" Its accounts are gone too: {', '.join(gone)}." if gone else ""))
+
+
+def add_site(r):
+    if not (h := site_of(str(r.get("site") or ""))):
+        return refused("site: an address like news.example.com")
+    change(lambda a: a.update(sites=sorted({*a["sites"], h})))
+    denied.pop(h, None)
+    return said(f"{h} is allowed. To read it as you, sign in with a password or cookies.")
+
+
+def websites(_):
+    a, now = accounts(), time.time()
+    return 200, ([f"✓ {h}" for h in a["sites"]] + [f"🔑 {k}: {', '.join(v['hosts'])}" for k, v in sorted(a["logins"].items())]
+                 + [f"⛔ {h} (blocked for now)" for h, t in sorted(denied.items()) if t > now]) or "No websites yet: a new one asks you first."
+
+
+def accounts_tool(caller, sites, req):
+    return 200, {k: v["hosts"] for k, v in sorted(accounts()["logins"].items())} or {"accounts": "none yet: the owner adds them"}
 
 
 # ---- short links (zip1.io) ---------------------------------------------------------------------------------------
@@ -511,11 +725,17 @@ def features(sites):
             "how": "Send the address. galshan only opens it (no clicks or forms), and only public addresses open.",
             "input": {"type": "object", "properties": {
                 "url": {"type": "string", "description": "Full http(s) address"},
-                "site": {"type": "string", "enum": browse_sites, "description": "Which browser user; default public"},
+                **({"account": {"type": "string", "description": "One of the owner's accounts (the accounts tool lists them), to read "
+                                "as the owner; leave out for public pages. A page on an account's site uses it by itself."}} if "logins" in sites else
+                   {"site": {"type": "string", "enum": browse_sites, "description": "Which browser user; default public"}}),
                 "json": {"type": "boolean", "description": "Also return the JSON data the page loaded"}},
                 "required": ["url"]},
+            **({"asks_owner": "A website the owner hasn't allowed yet asks the owner first; no answer in 2 minutes means no."} if "logins" in sites else {}),
             "returns": "url, status, title, text (text_cut if longer), links, blocked; json with json: true.",
             "limits": f"Up to {S['MAX_BROWSERS']} pages at a time; 100 s a page."})
+    if "logins" in sites:
+        f.append({"name": "accounts", "method": "GET", "path": "/accounts", "input": {"type": "object", "properties": {}},
+                  "summary": "The owner's accounts for web browsing now: each name and its sites (never what is in them)."})
     if "shorten" in sites:
         f.append({
             "name": "shorten", "method": "POST", "path": "/shorten",
@@ -558,7 +778,8 @@ def features(sites):
                        "expiration_time, is_password_protected, top_countries, recent_clicks.",
             "limits": "30 a minute."})
     if "owner" in sites:
-        f += [{"name": p[1:], "title": t, "method": m, "path": p, "summary": s} for p, (m, t, s, _) in OWNER.items()]
+        f += [{"name": p[1:].replace("/", "-"), "title": t, "method": m, "path": p, "summary": s,
+               **({"input": {"type": "object", "properties": i, "required": list(i)}} if i else {})} for p, (m, t, s, i, _) in owner_actions().items()]
     return {"service": "galshan", "features": f}
 
 
@@ -577,13 +798,40 @@ def owner_run(on):
     return {"running": on}
 
 
-OWNER = {"/status": ("GET", "Status", "Running or stopped, pages in the last 24 hours", owner_status),  # the owner's key only
-         "/log": ("GET", "Recent pages", "The last 10 pages opened", owner_log),
-         "/stop": ("POST", "Stop", "Open no page until Start or a restart", lambda: owner_run(False)),
-         "/start": ("POST", "Start", "Open pages again", lambda: owner_run(True))}
+def owner_actions():
+    """The owner's actions (the owner's key only; a keeper shows them as buttons): path -> (method, title, summary,
+    inputs, fn(inputs) -> (HTTP status, answer)). Choices are the current websites and accounts."""
+    a, now = accounts(), time.time()
+    names, blocked = sorted(a["logins"]), sorted(h for h, t in denied.items() if t > now)
+    text = lambda d, **x: {"type": "string", "description": d, **x}
+    site = {"site": text("Which website? e.g. example.com (its subdomains too)")}
+    name = {"name": text("A short name for this account, e.g. work (letters, digits or -, up to 20); a name in use signs in again")}
+    file = {"cookies": text("Log in to the site in your browser, export its cookies (e.g. with the Get cookies.txt LOCALLY extension) "
+                            "and send the cookies.txt or JSON file", **{"x-file": True})}
+    acts = [("GET", "/status", "Status", "Running or stopped, pages in the last 24 hours", {}, lambda r: (200, owner_status())),
+            ("GET", "/log", "Recent pages", "The last 10 pages opened", {}, lambda r: (200, owner_log())),
+            ("POST", "/stop", "Stop", "Open no page until Start or a restart", {}, lambda r: (200, owner_run(False))),
+            ("POST", "/start", "Start", "Open pages again", {}, lambda r: (200, owner_run(True)))]
+    if S["CALLER_KEY"]:  # a keeper's assistant ("logins"): its websites and accounts
+        acts += [("GET", "/websites", "Websites", "The websites your assistant may read, your accounts, the blocked ones", {}, websites),
+                 ("POST", "/websites/add", "Add website", "Your assistant may read it without asking", {"site": text("Which website? e.g. news.example.com")}, add_site),
+                 ("POST", "/accounts/password", "Sign in with a password", "Your assistant reads the site as you", {**site, **name,
+                  "page": text("The login page's full address, starting with https://"), "user": text("The username"),
+                  "password": text("The password", **{"x-secret": True})}, password_login),
+                 ("POST", "/accounts/cookies", "Sign in with cookies", "Your assistant reads the site as you", {**site, **name, **file},
+                  lambda r: sign_in(r, c if isinstance(c := cookies(r.get("cookies") or ""), str) else {"cookies": c}))]
+        acts += [("POST", "/accounts/more", "Add cookies", "Another site's cookies for an account that signs in there",
+                  {"name": text("Which account?", enum=names), **file}, more_cookies),
+                 ("POST", "/accounts/rename", "Rename account", "A new name for an account", {"name": text("Which account?", enum=names),
+                  "new": text("Its new name (letters, digits or -, up to 20)")}, rename),
+                 ("POST", "/accounts/remove", "Remove account", "Its password or cookies are deleted", {"name": text("Which account?", enum=names)}, remove)] if names else []
+        acts += [("POST", "/websites/remove", "Remove website", "It asks you again; its accounts go too", {"site": text("Which website?", enum=a["sites"])}, remove_site)] if a["sites"] else []
+        acts += [("POST", "/websites/unblock", "Unblock", "A blocked website asks you again", {"site": text("Which website?", enum=blocked)},
+                  lambda r: (denied.pop(str(r.get("site")), None), said(f"{r.get('site')} asks you again."))[1])] if blocked else []
+    return {p: (m, t, s, i, fn) for m, p, t, s, i, fn in acts}
 
 
-TOOLS = {"browse": browse, "shorten": shorten, "stats": link_stats}  # a new feature: add it here too
+TOOLS = {"browse": browse, "shorten": shorten, "stats": link_stats, "accounts": accounts_tool}  # a new feature: add it here too
 
 
 def mcp(caller, sites, req):
@@ -627,40 +875,42 @@ class Handler(BaseHTTPRequestHandler):
         caller, sites = caller_of(self.headers.get("Authorization", ""))
         if not caller:
             return self.answer(401, {"error": "unknown key"})
-        if self.path == "/features":
+        path, _, query = self.path.partition("?")
+        if path == "/features":
             return self.answer(200, features(sites))
-        if not self.owner(sites, "GET"):
+        if path == "/accounts" and "logins" in sites:
+            return self.answer(*accounts_tool(caller, sites, {}))
+        if not self.owner(sites, "GET", path, dict(urllib.parse.parse_qsl(query))):
             self.answer(404, {"error": "not found"})
 
-    def owner(self, sites, method):
-        """One of the owner's actions (OWNER), for the owner's key only -> whether it was one."""
-        if "owner" in sites and OWNER.get(self.path, ("",))[0] == method:
-            self.answer(200, OWNER[self.path][3]())
-            return True
-        return False
+    def owner(self, sites, method, path, req):
+        """One of the owner's actions, for the owner's key only -> whether it was one."""
+        acts = owner_actions() if "owner" in sites else {}
+        if acts.get(path, ("",))[0] != method:
+            return False
+        self.answer(*acts[path][4](req))
+        return True
 
     def do_POST(self):
         caller, sites = caller_of(self.headers.get("Authorization", ""))
         if not caller:
             return self.answer(401, {"error": "unknown key"})
-        if self.owner(sites, "POST"):
-            return
-        if self.path not in ("/browse", "/shorten", "/stats", "/mcp", "/forget"):
-            return self.answer(404, {"error": "not found"})
         n = int(self.headers.get("Content-Length") or 0)
-        if not 0 < n <= 300000:  # a login's cookies can be large
+        if not 0 <= n <= 300000:  # a login's cookies can be large
             return self.answer(400, {"error": "send a small JSON body"})
         try:
-            req = json.loads(self.rfile.read(n))
+            req = json.loads(self.rfile.read(n) or b"{}")
         except ValueError:
             return self.answer(400, {"error": "the body must be JSON"})
         req = req if isinstance(req, dict) else {}
+        if self.owner(sites, "POST", self.path, req):
+            return
+        if self.path not in ("/browse", "/shorten", "/stats", "/mcp"):
+            return self.answer(404, {"error": "not found"})
         if self.path == "/browse":
             return self.answer(*browse(caller, sites, req))
         if self.path == "/mcp":
             return self.answer(*mcp(caller, sites, req))
-        if self.path == "/forget":
-            return self.answer(*forget(sites, req))
         self.answer(*(shorten if self.path == "/shorten" else link_stats)(caller, sites, req))
 
     def log_message(self, *a):

@@ -1,5 +1,5 @@
-# galshan in a container, e.g. behind a tachles v2 keeper: one key from the environment (CALLER_KEY), public pages only,
-# no Telegram bot. The browser runs as the API's own user (BROWSE_AS=-), no sudo; setup/container-start keeps it off
+# galshan in a container behind a tachles v2 keeper: one key from the environment (CALLER_KEY), the owner's websites and
+# accounts (README "Behind a keeper"), no Telegram bot. The browser runs as the API's own user (BROWSE_AS=-), no sudo; setup/container-start keeps it off
 # private networks. Run with cap_add NET_ADMIN, SETUID, SETGID, SETPCAP (used once at start, then dropped).
 FROM debian:12-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 ARG PW=1.60.0
