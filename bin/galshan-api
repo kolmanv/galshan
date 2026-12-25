@@ -497,13 +497,17 @@ def refused(text):
     return 400, {"error": text}
 
 
+def own_accounts(h):
+    """The accounts signed in on this site (not ones that only got its cookies added)."""
+    return sorted(k for k, v in accounts()["logins"].items() if v["hosts"][0] == h)
+
+
 def default_name(h, another=False):
     """No name given: the site's only account (signed in again), else (or another) the site's first word (events), -2 if taken."""
-    L = accounts()["logins"]
-    if len(mine := [k for k, v in L.items() if h in v["hosts"]]) == 1 and not another:
+    if len(mine := own_accounts(h)) == 1 and not another:
         return mine[0]
-    base = re.sub(r"[^a-z0-9-]", "", h.split(".")[0])[:17] or "site"
-    return next(k for i in range(1, 100) if (k := base + f"-{i}" * (i > 1)) not in L.keys() | {"public"})
+    base, L = re.sub(r"[^a-z0-9-]", "", h.split(".")[0])[:17] or "site", accounts()["logins"].keys() | {"public"}
+    return next((k for i in range(1, 100) if (k := base + f"-{i}" * (i > 1)) not in L), "")  # "": all taken, refused
 
 
 def sign_in(r, entry):
@@ -561,13 +565,13 @@ def cookies_how(r):
     page, (k, v, go, back) = signin_page(h), ("name", n, "/accounts/more", "/account") if n else ("site", h, "/accounts/cookies", "/website")
     o = host_of(page)
     other = "" if o == h else f" It signs in at {o}: those cookies also open other sites that sign in there. If you don't know {o}, export on {h} itself."
-    mine = [] if n or r.get("another") else sorted(x for x, y in a["logins"].items() if h in y["hosts"])
+    mine = [] if n else own_accounts(h)
     text = f"In Chrome, open {page} (sign in there if it asks), export its cookies with the cookie extension (e.g. Get cookies.txt LOCALLY) and send the file here."
-    rows = ([btn("/accounts/cookies/how", "As another account", site=h, another="1")] if mine else []) + [btn(back, f"‹ {v}", **{k: v})]
+    rows = ([btn(go, "As another account", site=h, another="1")] if mine else []) + [btn(back, f"‹ {v}", **{k: v})]  # only the file is asked
     if len(mine) > 1:  # which one signs in again: a button each (only the file is asked then)
         return said(f"{text}{other} Which account?", [btn(go, f"🔑 {x}", site=h, name=x) for x in mine] + rows)
     return said(text + (f" It replaces {mine[0]}'s sign-in." if mine else "") + other, rows,
-                {**feature(go), "args": {k: v} | ({"another": "1"} if r.get("another") else {})})  # the name is picked when the file comes
+                {**feature(go), "args": {k: v}})
 
 
 def password_login(r):
