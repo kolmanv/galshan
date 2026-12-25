@@ -125,8 +125,8 @@ def main():
                          "body": body[:JSON_BYTES].decode("utf-8", "replace")})
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True, args=["--no-sandbox", "--disable-dev-shm-usage",
-                                                          "--disable-gpu", "--no-zygote", "--renderer-process-limit=2"])
+        browser = p.chromium.launch(headless=True, chromium_sandbox=os.environ.get("CHROME_SANDBOX", "1") == "1",  # pages can't read files
+                                    args=["--disable-dev-shm-usage", "--disable-gpu", "--renderer-process-limit=2"])
         ctx = browser.new_context(accept_downloads=False, service_workers="block", locale="he-IL",
                                   timezone_id=os.environ.get("TZ", "Asia/Jerusalem"),
                                   storage_state=state if login and os.path.exists(state) else None)
