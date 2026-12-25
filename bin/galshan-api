@@ -565,11 +565,11 @@ def cookies_how(r):
     o = host_of(page)
     other = "" if o == h else f" It signs in at {o}: those cookies also open other sites that sign in there. If you don't know {o}, export on {h} itself."
     mine = [] if n else own_accounts(h)
-    text = f"In Chrome, open {page} (sign in there if it asks), export its cookies with the cookie extension (e.g. Get cookies.txt LOCALLY) and send the file here."
+    text = f"In Chrome, open {page} (sign in there if it asks), export its cookies with the cookie extension (e.g. Get cookies.txt LOCALLY)"
     rows = ([btn(go, "As another account", site=h)] if mine else []) + [btn(back, f"‹ {v}", **{k: v})]  # only the file is asked
     if len(mine) > 1:  # which one signs in again: a button each (only the file is asked then)
-        return said(f"{text}{other} Which account?", [btn(go, f"🔑 {x}", site=h, name=x) for x in mine] + rows)
-    return said(text + (f" It replaces {mine[0]}'s sign-in." if mine else "") + other, rows,
+        return said(f"{text}, tap the account, then send the file.{other}", [btn(go, f"🔑 {x}", site=h, name=x) for x in mine] + rows)
+    return said(text + " and send the file here." + (f" It replaces {mine[0]}'s sign-in." if mine else "") + other, rows,
                 {**feature(go), "args": {k: v, **({"name": mine[0]} if mine else {})}})
 
 
@@ -628,7 +628,7 @@ def remove(r):
 
 def remove_site(r):
     h, a = str(r.get("site") or ""), accounts()
-    if h not in a["sites"] and not any(h in v["hosts"] for v in a["logins"].values()):
+    if h not in a["sites"] and not own_accounts(h):
         return refused(f"no website {h}")
 
     def go(a):
@@ -943,7 +943,7 @@ def features(sites):
                        "expiration_time, is_password_protected, top_countries, recent_clicks.",
             "limits": "30 a minute."})
     if "owner" in sites:
-        f += [feature(p) for p in owner_actions()]
+        f += map(feature, owner_actions())
     return {"service": "galshan", "features": f}
 
 
