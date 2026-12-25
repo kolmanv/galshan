@@ -478,8 +478,8 @@ def cookies(text):
 MAX_LOGIN, TOO_MANY = 250000, "too many cookies: export only this site's (and its sign-in site's)"
 
 
-def said(text):
-    return 200, {"next": {"text": text}}  # the keeper shows the text
+def said(text, actions=()):
+    return 200, {"next": {"text": text, **({"actions": list(actions)} if actions else {})}}  # the keeper shows the text, and buttons
 
 
 def refused(text):
@@ -573,7 +573,7 @@ def add_site(r):
         return refused("site: an address like news.example.com")
     allow(h)
     denied.pop(h, None)
-    return said(f"{h} is allowed. To read it as you, sign in with a password or cookies.")
+    return said(f"{h} is allowed. To read it as you, sign in with a password or cookies.", [go("/website", h, site=h)])
 
 
 def unblock(r):
@@ -581,10 +581,47 @@ def unblock(r):
     return said(f"{h} asks you again.")
 
 
-def websites(_):
-    a, now = accounts(), time.time()
-    return said("\n".join([f"✓ {h}" for h in a["sites"]] + [f"🔑 {k}: {', '.join(v['hosts'])}" for k, v in sorted(a["logins"].items())]
-                          + [f"⛔ {h} (blocked for now)" for h, t in sorted(list(denied.items())) if t > now]) or "No websites yet: a new one asks you first.")
+def go(path, title, **args):
+    """A button under an answer: one of the owner's actions, its inputs given (the keeper doesn't ask them)."""
+    return {"name": path[1:].replace("/", "-"), "title": title, "args": args}
+
+
+def blocked_now():
+    return {h for h, t in list(denied.items()) if t > time.time()}
+
+
+def websites(r, per=8):
+    """One button per website, a page at a time: allowed ones first (🔑 its accounts), then the blocked ones."""
+    a, no, p = accounts(), blocked_now(), int(r["page"]) if str(r.get("page", "")).isdigit() else 0
+    keys = lambda h: sum(h in v["hosts"] for v in a["logins"].values())
+    hosts = sorted(set(a["sites"]).union(*(v["hosts"] for v in a["logins"].values())) - no) + sorted(no)
+    rows = [go("/website", f"{h} {'⛔' if h in no else '✓'}" + (f" 🔑{k}" if (k := keys(h)) else ""), site=h) for h in hosts[p * per:(p + 1) * per]]
+    rows += [go("/websites/more", "More ›", page=str(p + 1))] if len(hosts) > (p + 1) * per else []
+    rows += [go("/websites/more", "‹ Back", page=str(p - 1))] if p else []
+    pages = -(-len(hosts) // per)
+    return said(f"{len(hosts)} websites{f', page {p + 1} of {pages}' if pages > 1 else ''}: tap one for its accounts." if hosts
+                else "No websites yet: a new one asks you first, or tap Add website.", rows)
+
+
+def website(r):
+    h, a = str(r.get("site") or ""), accounts()
+    mine, no = sorted(k for k, v in a["logins"].items() if h in v["hosts"]), h in blocked_now()
+    rows = [go("/websites/unblock", "Unblock", site=h)] if no else [
+        go("/accounts/password", "Sign in with a password", site=h), go("/accounts/cookies", "Sign in with cookies", site=h),
+        *[go("/account", f"🔑 {k}", name=k) for k in mine], go("/websites/remove", "Remove website", site=h)]
+    return said(f"{h}: " + ("blocked for now." if no else "your assistant may read it. "
+                            + (f"Accounts: {', '.join(mine)}." if mine else "No accounts: sign in to read it as you.")),
+                rows + [go("/websites", "‹ Websites")])
+
+
+def account_menu(r):
+    n = str(r.get("name") or "")
+    if not (v := accounts()["logins"].get(n)):
+        return refused(f"no account called {n}")
+    on = sorted({c["domain"].lstrip(".") for c in v.get("cookies", [])})
+    return said(f"Account {n} on {', '.join(v['hosts'])}: " + "; ".join(["a password"] * bool(v.get("password")) + [f"cookies of {', '.join(on)}"] * bool(on)) + ".",
+                [go("/accounts/more", "Add cookies", name=n), go("/accounts/rename", "Rename", name=n),
+                 go("/accounts/remove", "Remove", name=n), go("/website", f"‹ {v['hosts'][0]}", site=v["hosts"][0])])
 
 
 def accounts_tool(caller, sites, req):
@@ -823,13 +860,16 @@ def features(sites):
             "limits": "30 a minute."})
     if "owner" in sites:
         f += [{"name": p[1:].replace("/", "-"), "title": t, "method": m, "path": p, "summary": s,
-               **({"input": {"type": "object", "properties": i, "required": list(i)}} if i else {})} for p, (m, t, s, i, _) in owner_actions().items()]
+               **({"input": {"type": "object", "properties": i, "required": list(i)}} if i else {}), **({} if p in MENU else {"x-menu": False})}
+              for p, (m, t, s, i, _) in owner_actions().items()]
     return {"service": "galshan", "features": f}
 
 
-def owner_status():
+def owner_status(_):
     n, bad = day_stats()
-    return {"running": not os.path.exists(STOPPED), "pages_24h": n, "not_opened_24h": bad}
+    rows = [f"{x['time']} {x['host']} {x['status']}" for x in owner_log()]
+    return said(f"{'Stopped' if os.path.exists(STOPPED) else 'Running'}: {n} pages in the last 24 hours, {bad} not opened."
+                + ("\nRecent pages:\n" + "\n".join(rows) if rows else ""))
 
 
 def owner_log():
@@ -837,41 +877,35 @@ def owner_log():
             for r in list(recent)[-10:]]
 
 
-def owner_run(on):
-    pathlib.Path(STOPPED).unlink(missing_ok=True) if on else pathlib.Path(STOPPED).touch()
-    return {"running": on}
+MENU = ("/status", "/websites", "/websites/add")  # the rest is reached through an answer's buttons (a website, an account)
 
 
 def owner_actions():
     """The owner's actions (the owner's key only; a keeper shows them as buttons): path -> (method, title, summary,
-    inputs, fn(inputs) -> (HTTP status, answer)). Choices are the current websites and accounts."""
-    a, now = accounts(), time.time()
-    names, blocked = sorted(a["logins"]), sorted(h for h, t in list(denied.items()) if t > now)
+    inputs, fn(inputs) -> (HTTP status, answer))."""
     text = lambda d, **x: {"type": "string", "description": d, **x}
-    site = {"site": text("Which website? e.g. example.com (its subdomains too)")}
+    site, account = {"site": text("Which website?")}, {"name": text("Which account?")}
     name = {"name": text("A short name for this account, e.g. work (letters, digits or -, up to 20); a name in use signs in again")}
     file = {"cookies": text("Log in to the site in your browser, export its cookies (e.g. with the Get cookies.txt LOCALLY extension) "
                             "and send the cookies.txt or JSON file", **{"x-file": True})}
-    acts = [("GET", "/status", "Status", "Running or stopped, pages in the last 24 hours", {}, lambda r: (200, owner_status())),
-            ("GET", "/log", "Recent pages", "The last 10 pages opened", {}, lambda r: (200, owner_log())),
-            ("POST", "/stop", "Stop", "Open no page until Start or a restart", {}, lambda r: (200, owner_run(False))),
-            ("POST", "/start", "Start", "Open pages again", {}, lambda r: (200, owner_run(True)))]
+    acts = [("GET", "/status", "Status", "Running or stopped, pages in the last 24 hours, the last 10", {}, owner_status)]
     if S["CALLER_KEY"]:  # a keeper's assistant ("logins"): its websites and accounts
-        acts += [("GET", "/websites", "Websites", "The websites your assistant may read, your accounts, the blocked ones", {}, websites),
+        acts += [("GET", "/websites", "Websites", "The websites your assistant may read, and the blocked ones", {}, websites),
+                 ("GET", "/websites/more", "More websites", "The next page of websites", {"page": text("Which page?")}, websites),
                  ("POST", "/websites/add", "Add website", "Your assistant may read it without asking", {"site": text("Which website? e.g. news.example.com")}, add_site),
+                 ("GET", "/website", "Website", "Its accounts and what to do with it", site, website),
+                 ("GET", "/account", "Account", "What to do with an account", account, account_menu),
                  ("POST", "/accounts/password", "Sign in with a password", "Your assistant reads the site as you", {**site, **name,
                   "page": text("The login page's full address, starting with https://"), "user": text("The username"),
                   "password": text("The password", **{"x-secret": True})}, password_login),
                  ("POST", "/accounts/cookies", "Sign in with cookies", "Your assistant reads the site as you", {**site, **name, **file},
-                  lambda r: sign_in(r, lambda h: c if isinstance(c := cookies(r.get("cookies") or ""), str) else {"cookies": c}))]
-        acts += [("POST", "/accounts/more", "Add cookies", "Another site's cookies for an account that signs in there",
-                  {"name": text("Which account?", enum=names), **file}, more_cookies),
-                 ("POST", "/accounts/rename", "Rename account", "A new name for an account", {"name": text("Which account?", enum=names),
+                  lambda r: sign_in(r, lambda h: c if isinstance(c := cookies(r.get("cookies") or ""), str) else {"cookies": c})),
+                 ("POST", "/accounts/more", "Add cookies", "Another site's cookies for an account that signs in there", {**account, **file}, more_cookies),
+                 ("POST", "/accounts/rename", "Rename account", "A new name for an account", {**account,
                   "new": text("Its new name (letters, digits or -, up to 20)")}, rename),
-                 ("POST", "/accounts/remove", "Remove account", "Its password or cookies are deleted", {"name": text("Which account?", enum=names)}, remove)] if names else []
-        acts += [("POST", "/websites/remove", "Remove website", "It asks you again; its accounts go too", {"site": text("Which website?", enum=a["sites"])}, remove_site)] if a["sites"] else []
-        acts += [("POST", "/websites/unblock", "Unblock", "A blocked website asks you again", {"site": text("Which website?", enum=blocked)},
-                  unblock)] if blocked else []
+                 ("POST", "/accounts/remove", "Remove account", "Its password or cookies are deleted", account, remove),
+                 ("POST", "/websites/remove", "Remove website", "It asks you again; its accounts go too", site, remove_site),
+                 ("POST", "/websites/unblock", "Unblock", "A blocked website asks you again", site, unblock)]
     return {p: (m, t, s, i, fn) for m, p, t, s, i, fn in acts}
 
 

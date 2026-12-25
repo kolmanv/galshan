@@ -45,7 +45,7 @@ res = []
 def check(n, ok): res.append(ok); print(("PASS " if ok else "FAIL ") + n)
 try:
     _, f = call("OWN", "GET", "/features"); names = [x["name"] for x in f["features"]]
-    check("owner sees websites and sign-in actions, not account ones yet", "websites-add" in names and "accounts-cookies" in names and "accounts-remove" not in names)
+    check("owner actions all listed (the account ones hidden from the menu)", "websites-add" in names and "accounts-cookies" in names and "accounts-remove" in names)
     check("owner can't use the assistant's tools", call("OWN", "POST", "/browse", {"url": "https://a.example"})[0] == 403)
     _, tl = call("AST", "POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}); tools = {t["name"]: t for t in tl["result"]["tools"]}
     check("assistant tools: browse with account, accounts; no owner actions", "account" in tools["browse"]["inputSchema"]["properties"] and "accounts" in tools and "websites-add" not in tools)
@@ -68,18 +68,31 @@ try:
     _, acc = call("AST", "POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "accounts", "arguments": {}}}); t = acc["result"]["content"][0]["text"]
     check("accounts tool: names and sites, no secrets", "t-one" in t and "shop.example" in t and "SECRET1" not in t and '"p"' not in t)
     _, f = call("OWN", "GET", "/features"); fs = {x["name"]: x for x in f["features"]}
-    check("account actions with the names as choices", fs["accounts-remove"]["input"]["properties"]["name"]["enum"] == ["t-one", "t-two"] and fs["accounts-password"]["input"]["properties"]["password"].get("x-secret"))
-    check("blocked site can be unblocked", fs["websites-unblock"]["input"]["properties"]["site"]["enum"] == ["news.example"])
+    check("the menu: Status, Websites, Add website; the rest only under a website", [k for k, x in fs.items() if "x-menu" not in x and k in ("status", "websites", "websites-add", "website", "accounts-remove")] == ["status", "websites", "websites-add"]
+          and fs["accounts-password"]["input"]["properties"]["password"].get("x-secret"))
+    _, w = call("OWN", "GET", "/websites"); acts = {a["title"]: a for a in w["next"]["actions"]}
+    check("websites: a button each, 🔑 its accounts, blocked last", list(acts)[-1] == "news.example ⛔" and acts["shop.example ✓ 🔑2"]["args"] == {"site": "shop.example"})
+    _, w = call("OWN", "GET", "/website?site=shop.example"); acts = {a["title"]: a for a in w["next"]["actions"]}
+    check("a website: sign in, its accounts, remove, back", list(acts) == ["Sign in with a password", "Sign in with cookies", "🔑 t-one", "🔑 t-two", "Remove website", "‹ Websites"]
+          and acts["🔑 t-one"] == {"name": "account", "title": "🔑 t-one", "args": {"name": "t-one"}} and "t-one, t-two" in w["next"]["text"])
+    _, w = call("OWN", "GET", "/website?site=news.example"); check("a blocked website: Unblock", [a["title"] for a in w["next"]["actions"]] == ["Unblock", "‹ Websites"])
+    _, w = call("OWN", "GET", "/account?name=t-one"); check("an account: its actions, its name given", [a["title"] for a in w["next"]["actions"]] == ["Add cookies", "Rename", "Remove", "‹ shop.example"]
+          and all(a["args"] == {"name": "t-one"} for a in w["next"]["actions"][:3]) and "cookies of shop.example" in w["next"]["text"] and "SECRET" not in json.dumps(w))
+    check("an unknown account refused", call("OWN", "GET", "/account?name=zz")[0] == 400)
     open(f"{D}/state/t-one-aaaaaaaaaaaa.json", "w").write("{}")
     st, o = call("OWN", "POST", "/accounts/rename", {"name": "t-one", "new": "t-two"}); check("rename to a taken name refused", st == 400)
     st, o = call("OWN", "POST", "/accounts/rename", {"name": "t-one", "new": "work"}); check("rename -> old session gone", st == 200 and not os.path.exists(f"{D}/state/t-one-aaaaaaaaaaaa.json"))
     st, o = call("OWN", "POST", "/accounts/more", {"name": "work", "cookies": ".auth.example\tTRUE\t/\tTRUE\t0\tkc\tSECRET2"}); check("add another site's cookies", st == 200 and "auth.example" in o["next"]["text"])
     st, o = call("OWN", "POST", "/websites/add", {"site": "https://www.shop.example/x"}); check("add website (www and path folded)", st == 200 and "shop.example is allowed" in o["next"]["text"])
     st, o = call("OWN", "POST", "/websites/remove", {"site": "shop.example"}); check("remove website takes its accounts", "work" in o["next"]["text"] and "t-two" in o["next"]["text"])
-    _, w = call("OWN", "GET", "/websites"); w = w["next"]["text"]; check("websites list", "blog.example" in w and "shop" not in w)
+    _, w = call("OWN", "GET", "/websites"); w = w["next"]["text"]; acts = [x["title"] for x in call("OWN", "GET", "/websites")[1]["next"]["actions"]]; check("websites list", "2 websites" in w and acts == ["blog.example ✓", "news.example ⛔"])
     check("accounts file owner-only", oct(os.stat(f"{D}/state/accounts.json").st_mode & 0o777) == "0o600")
     st, o = call("OWN", "POST", "/websites/unblock", {"site": "news.example"}); answers[:] = [1]; o = browse("https://news.example/d"); check("unblocked site asks again", o.get("status") == 200)
-    check("status still works", call("OWN", "GET", "/status")[1].get("running") is True)
+    check("status still works", call("OWN", "GET", "/status")[1]["next"]["text"].startswith("Running:"))
+    for i in range(12): call("OWN", "POST", "/websites/add", {"site": f"p{i:02}.example"})
+    _, w = call("OWN", "GET", "/websites"); t = [a["title"] for a in w["next"]["actions"]]
+    _, w2 = call("OWN", "GET", "/websites/more?page=1"); t2 = [a["title"] for a in w2["next"]["actions"]]
+    check("websites: 8 a page, More, Back", len(t) == 9 and t[-1] == "More ›" and t2[-1] == "‹ Back" and "page 2 of 2" in w2["next"]["text"] and not set(t[:8]) & set(t2))
     o = browse("https://www.blog.example/x", site="t-one"); check("assistant's site= is ignored", o.get("got_site") == "public")
     o = browse("https:\\\\evil.example\\x"); check("backslash address refused", "full http" in o.get("error", ""))
     o = browse("https://blog.example/?u=https%253A%252F%252Fevil2.example"); check("percent-encoded embedded address refused", "evil2.example" in o.get("error", ""))
