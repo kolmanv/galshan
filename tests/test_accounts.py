@@ -104,7 +104,7 @@ try:
     for s in ("oidc.example", "trick.example"): call("OWN", "POST", "/websites/add", {"site": s})
     check("cookies: an outside login service (Google, Microsoft...): the site itself", "open https://oidc.example/ " in call("OWN", "GET", "/accounts/cookies/how?site=oidc.example")[1]["next"]["text"])
     call("OWN", "POST", "/websites/add", {"site": "app.corp.example"})
-    check("cookies: a login site of the same domain: its address", "open https://login.corp.example/ " in call("OWN", "GET", "/accounts/cookies/how?site=app.corp.example")[1]["next"]["text"])
+    check("cookies: another login site, even of the same domain: the site itself (only Keycloak is named)", "open https://app.corp.example/ " in call("OWN", "GET", "/accounts/cookies/how?site=app.corp.example")[1]["next"]["text"])
     call("OWN", "POST", "/websites/remove", {"site": "app.corp.example"}); call("OWN", "POST", "/websites/add", {"site": "shop.co.il"})
     check("cookies: another .co.il site isn't the same domain", "open https://shop.co.il/ " in call("OWN", "GET", "/accounts/cookies/how?site=shop.co.il")[1]["next"]["text"])
     call("OWN", "POST", "/websites/remove", {"site": "shop.co.il"})

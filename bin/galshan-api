@@ -527,17 +527,16 @@ def signed_in(n):
 
 
 def signin_page(h):
-    """Where the owner copies the cookies from: the login service the site checks quietly (a Keycloak account page, or
-    a login site under the same domain), else the site itself, also for Google, Microsoft and the like (the site keeps
-    its own cookie; theirs would open the owner's whole account). A found one is kept until a restart."""
+    """Where the owner copies the cookies from: the Keycloak login service the site checks quietly (its account page),
+    else the site itself, also for Google, Microsoft and the like (the site keeps its own cookie; theirs would open
+    the owner's whole account). A found one is kept until a restart."""
     if h in signin_at:
         return signin_at[h]
     _, out = open_page("public", f"https://{h}/")
-    o, up = host_of(s := out.get("signin") or ""), h.split(".", 1)[1] if h.count(".") > 1 else h  # its domain: kli.one for events.kli.one
-    same = o.endswith("." + up) and not re.fullmatch(r"(co|ac|org|gov|net|com|edu|muni)\.[a-z]{2}", up)  # never all of .co.il
-    if page := (m := KEYCLOAK.match(s)) and m[1] + "/account" or same and f"https://{o}/":
-        signin_at[h] = page
-    return page or f"https://{h}/"
+    if not (m := KEYCLOAK.match(out.get("signin") or "")):
+        return f"https://{h}/"
+    signin_at[h] = m[1] + "/account"
+    return signin_at[h]
 
 
 def cookies_how(r):
@@ -581,7 +580,8 @@ def more_cookies(r):
     if err := change(add):
         return refused(err)
     forget_session(n)
-    return said(f"Account {n} now has cookies of {', '.join(sorted({c['domain'].lstrip('.') for c in cs}))} too. " + signed_in(n), account_buttons(n, accounts()["logins"][n]["hosts"][0]))
+    h = accounts()["logins"][n]["hosts"][0]  # before the check: it may be removed meanwhile
+    return said(f"Account {n} now has cookies of {', '.join(sorted({c['domain'].lstrip('.') for c in cs}))} too. " + signed_in(n), account_buttons(n, h))
 
 
 def rename(r):

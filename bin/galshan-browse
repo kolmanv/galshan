@@ -101,7 +101,7 @@ def main():
                 f = q.frame
             except PWError:  # a pop-up's frame may not exist yet
                 return r.abort("blockedbyclient")
-            if not signin and SIGNIN.search(q.url) and own(f.parent_frame) and site(urllib.parse.parse_qs(urllib.parse.urlsplit(q.url).query).get("redirect_uri", [""])[0]) == site(url):
+            if not signin and SIGNIN.search(q.url) and own(f) and site(urllib.parse.parse_qs(urllib.parse.urlsplit(q.url).query).get("redirect_uri", [""])[0]) == site(url):
                 signin.append(q.url[:500])  # the site's own page or frame asks a login service to come back here: not an ad's look-alike
             if f.parent_frame is None and f != page.main_frame:  # no pop-ups
                 return r.abort("blockedbyclient")
