@@ -95,6 +95,7 @@ try:
     _, w = call("OWN", "GET", "/websites"); t = [a["title"] for a in w["next"]["actions"]]
     _, w2 = call("OWN", "GET", "/websites/more?page=1"); t2 = [a["title"] for a in w2["next"]["actions"]]
     check("websites: 8 a page, More, Back", len(t) == 9 and t[-1] == "More ›" and t2[-1] == "‹ Back" and "page 2 of 2" in w2["next"]["text"] and not set(t[:8]) & set(t2))
+    check("an old More past the end: the last page", "page 2 of 2" in call("OWN", "GET", "/websites/more?page=9")[1]["next"]["text"])
     o = browse("https://www.blog.example/x", site="t-one"); check("assistant's site= is ignored", o.get("got_site") == "public")
     o = browse("https:\\\\evil.example\\x"); check("backslash address refused", "full http" in o.get("error", ""))
     o = browse("https://blog.example/?u=https%253A%252F%252Fevil2.example"); check("percent-encoded embedded address refused", "evil2.example" in o.get("error", ""))

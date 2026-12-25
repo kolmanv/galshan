@@ -584,9 +584,13 @@ def unblock(r):
     return said(f"{h} asks you again.")
 
 
+def fname(path):
+    return path[1:].replace("/", "-")  # an owner action's name in /features: buttons must name it the same
+
+
 def btn(path, title, **args):
     """A button under an answer: one of the owner's actions, its inputs given (the keeper doesn't ask them)."""
-    return {"name": path[1:].replace("/", "-"), "title": title, "args": args}
+    return {"name": fname(path), "title": title, "args": args}
 
 
 def blocked_now():
@@ -598,10 +602,11 @@ def websites(r, per=8):
     a, no, p = accounts(), blocked_now(), int(r["page"]) if str(r.get("page", "")).isdigit() else 0
     keys = lambda h: sum(h in v["hosts"] for v in a["logins"].values())
     hosts = sorted(set(a["sites"]).union(*(v["hosts"] for v in a["logins"].values())) - no) + sorted(no)
+    pages = -(-len(hosts) // per)
+    p = min(p, max(pages - 1, 0))  # an old More after removals: the last page
     rows = [btn("/website", f"{h} {'⛔' if h in no else '✓'}" + (f" 🔑{k}" if (k := keys(h)) else ""), site=h) for h in hosts[p * per:(p + 1) * per]]
     rows += [btn("/websites/more", "More ›", page=str(p + 1))] if len(hosts) > (p + 1) * per else []
     rows += [btn("/websites/more", "‹ Back", page=str(p - 1))] if p else []
-    pages = -(-len(hosts) // per)
     return said(f"{len(hosts)} websites{f', page {p + 1} of {pages}' if pages > 1 else ''}: tap one for its accounts." if hosts
                 else "No websites yet: a new one asks you first, or tap Add website.", rows)
 
@@ -864,7 +869,7 @@ def features(sites):
                        "expiration_time, is_password_protected, top_countries, recent_clicks.",
             "limits": "30 a minute."})
     if "owner" in sites:
-        f += [{"name": p[1:].replace("/", "-"), "title": t, "method": m, "path": p, "summary": s,
+        f += [{"name": fname(p), "title": t, "method": m, "path": p, "summary": s,
                **({"input": {"type": "object", "properties": i, "required": list(i)}} if i else {}), **({} if p in MENU else {"x-menu": False})}
               for p, (m, t, s, i, _) in owner_actions().items()]
     return {"service": "galshan", "features": f}
