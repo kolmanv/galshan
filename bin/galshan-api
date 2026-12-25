@@ -502,10 +502,8 @@ def own_accounts(h):
     return sorted(k for k, v in accounts()["logins"].items() if v["hosts"][0] == h)
 
 
-def default_name(h, another=False):
-    """No name given: the site's only account (signed in again), else (or another) the site's first word (events), -2 if taken."""
-    if len(mine := own_accounts(h)) == 1 and not another:
-        return mine[0]
+def default_name(h):
+    """No name given: a new account named by the site's first word (events), -2 if taken."""
     base, L = re.sub(r"[^a-z0-9-]", "", h.split(".")[0])[:17] or "site", accounts()["logins"].keys() | {"public"}
     return next((k for i in range(1, 100) if (k := base + f"-{i}" * (i > 1)) not in L), "")  # "": all taken, refused
 
@@ -515,7 +513,8 @@ def sign_in(r, entry):
     h, n = site_of(str(r.get("site") or "")), str(r.get("name") or "").strip().lower()
     if not h:
         return refused("site: an address like example.com")
-    n = n or default_name(h, bool(r.get("another")))
+    if not (n := n or default_name(h)):
+        return refused(f"all names for {h} are taken: remove an account")
     if not re.fullmatch(r"[a-z0-9-]{1,20}", n) or n == "public":
         return refused("name: letters, digits or -, up to 20, e.g. work")
     if isinstance(entry := entry(h), str):
@@ -560,18 +559,18 @@ def cookies_how(r):
     if n and n not in a["logins"]:
         return refused(f"no account called {n}")
     h = a["logins"][n]["hosts"][0] if n else site_of(str(r.get("site") or ""))
-    if not n and h not in a["sites"] and not any(h in v["hosts"] for v in a["logins"].values()):
+    if not n and h not in a["sites"] and not own_accounts(h):
         return refused(f"no website {h}")
     page, (k, v, go, back) = signin_page(h), ("name", n, "/accounts/more", "/account") if n else ("site", h, "/accounts/cookies", "/website")
     o = host_of(page)
     other = "" if o == h else f" It signs in at {o}: those cookies also open other sites that sign in there. If you don't know {o}, export on {h} itself."
     mine = [] if n else own_accounts(h)
     text = f"In Chrome, open {page} (sign in there if it asks), export its cookies with the cookie extension (e.g. Get cookies.txt LOCALLY) and send the file here."
-    rows = ([btn(go, "As another account", site=h, another="1")] if mine else []) + [btn(back, f"‹ {v}", **{k: v})]  # only the file is asked
+    rows = ([btn(go, "As another account", site=h)] if mine else []) + [btn(back, f"‹ {v}", **{k: v})]  # only the file is asked
     if len(mine) > 1:  # which one signs in again: a button each (only the file is asked then)
         return said(f"{text}{other} Which account?", [btn(go, f"🔑 {x}", site=h, name=x) for x in mine] + rows)
     return said(text + (f" It replaces {mine[0]}'s sign-in." if mine else "") + other, rows,
-                {**feature(go), "args": {k: v}})
+                {**feature(go), "args": {k: v, **({"name": mine[0]} if mine else {})}})
 
 
 def password_login(r):
@@ -684,7 +683,7 @@ def websites(r, per=8):
 
 def website(r):
     h, a = str(r.get("site") or ""), accounts()
-    mine, no = sorted(k for k, v in a["logins"].items() if h in v["hosts"]), h in blocked_now()
+    mine, no = own_accounts(h), h in blocked_now()
     if h not in a["sites"] and not (mine or no):
         return refused(f"no website {h}")
     rows = [btn("/websites/unblock", "Unblock", site=h)] if no else [
@@ -964,7 +963,7 @@ def owner_actions():
     text = lambda d, **x: {"type": "string", "description": d, **x}
     site, account = {"site": text("Which website?")}, {"name": text("Which account?")}
     name = {"name": text("A short name for this account, e.g. work (letters, digits or -, up to 20); a name in use signs in again")}
-    optional = {"name": {**name["name"], "x-optional": True}, "another": {"type": "string", "x-optional": True}}  # another: a new name, not the site's account
+    optional = {"name": {**name["name"], "x-optional": True}}  # none: a new account named by the site
     file = {"cookies": text("The cookies.txt or JSON file the cookie extension exported", **{"x-file": True})}
     acts = [("GET", "/status", "Status", "Running or stopped, pages in the last 24 hours, the last 10", {}, owner_status)]
     if S["CALLER_KEY"]:  # a keeper's assistant ("logins"): its websites and accounts
