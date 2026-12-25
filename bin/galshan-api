@@ -575,7 +575,7 @@ def add_site(r):
         return refused("site: an address like news.example.com")
     allow(h)
     denied.pop(h, None)
-    return said(f"{h} is allowed. To read it as you, sign in with a password or cookies.", [go("/website", h, site=h)])
+    return said(f"{h} is allowed. To read it as you, sign in with a password or cookies.", [btn("/website", h, site=h)])
 
 
 def unblock(r):
@@ -584,7 +584,7 @@ def unblock(r):
     return said(f"{h} asks you again.")
 
 
-def go(path, title, **args):
+def btn(path, title, **args):
     """A button under an answer: one of the owner's actions, its inputs given (the keeper doesn't ask them)."""
     return {"name": path[1:].replace("/", "-"), "title": title, "args": args}
 
@@ -598,9 +598,9 @@ def websites(r, per=8):
     a, no, p = accounts(), blocked_now(), int(r["page"]) if str(r.get("page", "")).isdigit() else 0
     keys = lambda h: sum(h in v["hosts"] for v in a["logins"].values())
     hosts = sorted(set(a["sites"]).union(*(v["hosts"] for v in a["logins"].values())) - no) + sorted(no)
-    rows = [go("/website", f"{h} {'⛔' if h in no else '✓'}" + (f" 🔑{k}" if (k := keys(h)) else ""), site=h) for h in hosts[p * per:(p + 1) * per]]
-    rows += [go("/websites/more", "More ›", page=str(p + 1))] if len(hosts) > (p + 1) * per else []
-    rows += [go("/websites/more", "‹ Back", page=str(p - 1))] if p else []
+    rows = [btn("/website", f"{h} {'⛔' if h in no else '✓'}" + (f" 🔑{k}" if (k := keys(h)) else ""), site=h) for h in hosts[p * per:(p + 1) * per]]
+    rows += [btn("/websites/more", "More ›", page=str(p + 1))] if len(hosts) > (p + 1) * per else []
+    rows += [btn("/websites/more", "‹ Back", page=str(p - 1))] if p else []
     pages = -(-len(hosts) // per)
     return said(f"{len(hosts)} websites{f', page {p + 1} of {pages}' if pages > 1 else ''}: tap one for its accounts." if hosts
                 else "No websites yet: a new one asks you first, or tap Add website.", rows)
@@ -611,12 +611,12 @@ def website(r):
     mine, no = sorted(k for k, v in a["logins"].items() if h in v["hosts"]), h in blocked_now()
     if h not in a["sites"] and not (mine or no):
         return refused(f"no website {h}")
-    rows = [go("/websites/unblock", "Unblock", site=h)] if no else [
-        go("/accounts/password", "Sign in with a password", site=h), go("/accounts/cookies", "Sign in with cookies", site=h),
-        *[go("/account", f"🔑 {k}", name=k) for k in mine], go("/websites/remove", "Remove website", site=h)]
+    rows = [btn("/websites/unblock", "Unblock", site=h)] if no else [
+        btn("/accounts/password", "Sign in with a password", site=h), btn("/accounts/cookies", "Sign in with cookies", site=h),
+        *[btn("/account", f"🔑 {k}", name=k) for k in mine], btn("/websites/remove", "Remove website", site=h)]
     return said(f"{h}: " + ("blocked for now." if no else "your assistant may read it. "
                             + (f"Accounts: {', '.join(mine)}." if mine else "No accounts: sign in to read it as you.")),
-                rows + [go("/websites", "‹ Websites")])
+                rows + [btn("/websites", "‹ Websites")])
 
 
 def account_menu(r):
@@ -625,8 +625,8 @@ def account_menu(r):
         return refused(f"no account called {n}")
     on = sorted({c["domain"].lstrip(".") for c in v.get("cookies", [])})
     return said(f"Account {n} on {', '.join(v['hosts'])}: " + "; ".join(["a password"] * bool(v.get("password")) + [f"cookies of {', '.join(on)}"] * bool(on)) + ".",
-                [go("/accounts/more", "Add cookies", name=n), go("/accounts/rename", "Rename", name=n),
-                 go("/accounts/remove", "Remove", name=n), go("/website", f"‹ {v['hosts'][0]}", site=v["hosts"][0])])
+                [btn("/accounts/more", "Add cookies", name=n), btn("/accounts/rename", "Rename", name=n),
+                 btn("/accounts/remove", "Remove", name=n), btn("/website", f"‹ {v['hosts'][0]}", site=v["hosts"][0])])
 
 
 def accounts_tool(caller, sites, req):
@@ -872,14 +872,9 @@ def features(sites):
 
 def owner_status(_):
     n, bad = day_stats()
-    rows = [f"{x['time']} {x['host']} {x['status']}" for x in owner_log()]
+    rows = [f"{time.strftime('%d.%m %H:%M', time.localtime(r['t']))} {r['host']} {r['status']}" for r in list(recent)[-10:]]
     return said(f"{'Stopped' if os.path.exists(STOPPED) else 'Running'}: {n} pages in the last 24 hours, {bad} not opened."
                 + ("\nRecent pages:\n" + "\n".join(rows) if rows else ""))
-
-
-def owner_log():
-    return [{"time": time.strftime("%d.%m %H:%M", time.localtime(r["t"])), **{k: r[k] for k in ("site", "host", "status")}}
-            for r in list(recent)[-10:]]
 
 
 MENU = ("/status", "/websites", "/websites/add")  # the rest is reached through an answer's buttons (a website, an account)
