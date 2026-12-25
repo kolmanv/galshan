@@ -503,7 +503,7 @@ def default_name(h, another=False):
     if len(mine := [k for k, v in L.items() if h in v["hosts"]]) == 1 and not another:
         return mine[0]
     base = re.sub(r"[^a-z0-9-]", "", h.split(".")[0])[:17] or "site"
-    return next(k for i in range(1, 1000) if (k := base + f"-{i}" * (i > 1)) not in L.keys() | {"public"})
+    return next(k for i in range(1, 100) if (k := base + f"-{i}" * (i > 1)) not in L.keys() | {"public"})
 
 
 def sign_in(r, entry):
@@ -563,13 +563,11 @@ def cookies_how(r):
     other = "" if o == h else f" It signs in at {o}: those cookies also open other sites that sign in there. If you don't know {o}, export on {h} itself."
     mine = [] if n or r.get("another") else sorted(x for x, y in a["logins"].items() if h in y["hosts"])
     text = f"In Chrome, open {page} (sign in there if it asks), export its cookies with the cookie extension (e.g. Get cookies.txt LOCALLY) and send the file here."
-    back = [btn(back, f"‹ {v}", **{k: v})]
+    rows = ([btn("/accounts/cookies/how", "As another account", site=h, another="1")] if mine else []) + [btn(back, f"‹ {v}", **{k: v})]
     if len(mine) > 1:  # which one signs in again: a button each (only the file is asked then)
-        return said(f"{text}{other} Which account?", [btn("/accounts/cookies", f"🔑 {x}", site=h, name=x) for x in mine]
-                    + [btn("/accounts/cookies/how", "As another account", site=h, another="1")] + back)
-    return said(text + (f" It signs in again as {mine[0]}." if mine else "") + other,
-                ([btn("/accounts/cookies/how", "As another account", site=h, another="1")] if mine else []) + back,
-                {**feature(go), "args": {k: v, **({"another": "1"} if r.get("another") else {})}})  # the name is picked when the file comes
+        return said(f"{text}{other} Which account?", [btn(go, f"🔑 {x}", site=h, name=x) for x in mine] + rows)
+    return said(text + (f" It replaces {mine[0]}'s sign-in." if mine else "") + other, rows,
+                {**feature(go), "args": {k: v} | ({"another": "1"} if r.get("another") else {})})  # the name is picked when the file comes
 
 
 def password_login(r):
@@ -942,7 +940,7 @@ def features(sites):
                        "expiration_time, is_password_protected, top_countries, recent_clicks.",
             "limits": "30 a minute."})
     if "owner" in sites:
-        f += [feature(p, *v) for p, v in owner_actions().items()]
+        f += [feature(p) for p in owner_actions()]
     return {"service": "galshan", "features": f}
 
 
@@ -962,7 +960,7 @@ def owner_actions():
     text = lambda d, **x: {"type": "string", "description": d, **x}
     site, account = {"site": text("Which website?")}, {"name": text("Which account?")}
     name = {"name": text("A short name for this account, e.g. work (letters, digits or -, up to 20); a name in use signs in again")}
-    optional = {"name": text("A short name for this account (else the site's, e.g. events); a name in use signs in again", **{"x-optional": True})}
+    optional = {"name": {**name["name"], "x-optional": True}, "another": {"type": "string", "x-optional": True}}  # another: a new name, not the site's account
     file = {"cookies": text("The cookies.txt or JSON file the cookie extension exported", **{"x-file": True})}
     acts = [("GET", "/status", "Status", "Running or stopped, pages in the last 24 hours, the last 10", {}, owner_status)]
     if S["CALLER_KEY"]:  # a keeper's assistant ("logins"): its websites and accounts
@@ -987,10 +985,9 @@ def owner_actions():
     return {p: (m, t, s, i, fn) for m, p, t, s, i, fn in acts}
 
 
-def feature(p, m=None, t=None, s=None, i=None, _=None):
-    """An owner action as /features lists it (x-optional inputs aren't asked); its table row, or looked up."""
-    if m is None:
-        m, t, s, i, _ = owner_actions()[p]
+def feature(p):
+    """An owner action as /features lists it (x-optional inputs aren't asked)."""
+    m, t, s, i, _ = owner_actions()[p]
     return {"name": fname(p), "title": t, "method": m, "path": p, "summary": s, **({} if p in MENU else {"x-menu": False}),
             **({"input": {"type": "object", "properties": i, "required": [k for k, v in i.items() if not v.get("x-optional")]}} if i else {})}
 
