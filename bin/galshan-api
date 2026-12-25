@@ -479,7 +479,7 @@ MAX_LOGIN, TOO_MANY = 250000, "too many cookies: export only this site's (and it
 
 
 def said(text, actions=()):
-    return 200, {"next": {"text": text, **({"actions": list(actions)} if actions else {})}}  # the keeper shows the text, and buttons
+    return 200, {"next": {"text": text, "actions": list(actions)}}  # the keeper shows the text, and buttons
 
 
 def refused(text):
@@ -557,7 +557,9 @@ def remove(r):
 
 
 def remove_site(r):
-    h = str(r.get("site") or "")
+    h, a = str(r.get("site") or ""), accounts()
+    if h not in a["sites"] and not any(h in v["hosts"] for v in a["logins"].values()):
+        return refused(f"no website {h}")
 
     def go(a):
         gone = sorted(k for k, v in a["logins"].items() if h in v["hosts"])  # a website goes with its accounts
@@ -577,7 +579,8 @@ def add_site(r):
 
 
 def unblock(r):
-    denied.pop(h := str(r.get("site") or ""), None)
+    if denied.pop(h := str(r.get("site") or ""), None) is None:
+        return refused(f"{h} isn't blocked")
     return said(f"{h} asks you again.")
 
 
@@ -997,6 +1000,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def serve():
     os.makedirs(S["STATE"], exist_ok=True)
+    tg_conf()[0] or pathlib.Path(STOPPED).unlink(missing_ok=True)  # no admin bot: nothing could /start it (an old Stop)
     try:
         for line in open(S["LOG"]).readlines()[-200:]:
             recent.append(json.loads(line))
