@@ -8,7 +8,7 @@ with open(f"{D}/fakebrowse", "w") as f:
     f.write("#!/usr/bin/env python3\nimport json,sys; r=json.loads(sys.stdin.read()); L=r.get('login') or {}\n"  # signed in: a sid cookie or a password
             "me=L.get('password') or any(c['name']=='sid' for c in L.get('cookies',[]))\n"
             "sso={'//sso.example':'https://login.example/auth/realms/main/protocol/openid-connect/auth?client_id=x&prompt=none',"
-            "'//oidc.example':'https://idp.example/authorize?client_id=x&prompt=none','//trick.example':'https://trick.example@evil.example/realms/x/protocol/openid-connect/auth'}\n"
+            "'//oidc.example':'https://idp.example/authorize?client_id=x&prompt=none','//app.corp.example':'https://login.corp.example/authorize?prompt=none','//trick.example':'https://trick.example@evil.example/realms/x/protocol/openid-connect/auth'}\n"
             "sso={'signin':v for k,v in sso.items() if k in r['url']}\n"
             "print(json.dumps({'url':r['url'],'status':200,'title':'t','text':'ok'+' as you'*bool(me),'links':[],'blocked':{},'got_site':r['site'],'got_login':bool(L),**({'logged_in':True} if L else {}),**sso}))\n")
 os.chmod(f"{D}/fakebrowse", 0o755)
@@ -102,8 +102,11 @@ try:
     _, o = call("OWN", "GET", "/accounts/cookies/how?site=shop.example"); check("cookies: a plain site: copy them from the site", "open https://shop.example/ " in o["next"]["text"] and "also open" not in o["next"]["text"])
     check("cookies: a login service: says its cookies open other sites too", "It signs in at login.example" in call("OWN", "GET", "/accounts/cookies/how?site=sso.example")[1]["next"]["text"])
     for s in ("oidc.example", "trick.example"): call("OWN", "POST", "/websites/add", {"site": s})
-    check("cookies: another login service: its own address", "open https://idp.example/ " in call("OWN", "GET", "/accounts/cookies/how?site=oidc.example")[1]["next"]["text"])
-    t = call("OWN", "GET", "/accounts/cookies/how?site=trick.example")[1]["next"]["text"]; check("cookies: a user@host address shows the real host", "open https://evil.example/ " in t and "trick.example@" not in t)
+    check("cookies: an outside login service (Google, Microsoft...): the site itself", "open https://oidc.example/ " in call("OWN", "GET", "/accounts/cookies/how?site=oidc.example")[1]["next"]["text"])
+    call("OWN", "POST", "/websites/add", {"site": "app.corp.example"})
+    check("cookies: a login site of the same domain: its address", "open https://login.corp.example/ " in call("OWN", "GET", "/accounts/cookies/how?site=app.corp.example")[1]["next"]["text"])
+    call("OWN", "POST", "/websites/remove", {"site": "app.corp.example"})
+    t = call("OWN", "GET", "/accounts/cookies/how?site=trick.example")[1]["next"]["text"]; check("cookies: a user@host address: never that host, the site itself", "open https://trick.example/ " in t and "evil" not in t)
     for s in ("oidc.example", "trick.example"): call("OWN", "POST", "/websites/remove", {"site": s})
     _, o = call("OWN", "GET", "/accounts/more/how?name=work"); acts = o["next"]["actions"]
     check("add cookies: where from, then the file for that account", "https://shop.example/" in o["next"]["text"] and acts[0] == {"name": "accounts-more", "title": "Send the file", "args": {"name": "work"}})
@@ -114,7 +117,10 @@ try:
     check("accounts file owner-only", oct(os.stat(f"{D}/state/accounts.json").st_mode & 0o777) == "0o600")
     st, o = call("OWN", "POST", "/websites/unblock", {"site": "news.example"}); answers[:] = [1]; o = browse("https://news.example/d"); check("unblocked site asks again", o.get("status") == 200)
     open(f"{D}/state/stopped", "w").close(); n = len(asked); o = browse("https://stopped-new.example/")
-    check("stopped: refused before asking the owner", "stopped" in o.get("error", "") and len(asked) == n); os.remove(f"{D}/state/stopped")
+    check("stopped: refused before asking the owner", "stopped" in o.get("error", "") and len(asked) == n)
+    st, o = call("OWN", "POST", "/accounts/cookies", {"site": "blog.example", "name": "stp", "cookies": ".blog.example\tTRUE\t/\tTRUE\t0\tsid\tv"})
+    check("stopped: the sign-in check doesn't open pages", st == 200 and "Couldn't check the sign-in (galshan is stopped" in o["next"]["text"])
+    call("OWN", "POST", "/accounts/remove", {"name": "stp"}); os.remove(f"{D}/state/stopped")
     check("status still works", call("OWN", "GET", "/status")[1]["next"]["text"].startswith("Running:"))
     for i in range(12): call("OWN", "POST", "/websites/add", {"site": f"p{i:02}.example"})
     _, w = call("OWN", "GET", "/websites"); t = [a["title"] for a in w["next"]["actions"]]

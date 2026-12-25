@@ -526,16 +526,16 @@ def signed_in(n):
 
 
 def signin_page(h):
-    """Where the owner copies the cookies from: the login service the site checks quietly (its account page for
-    Keycloak), else the site itself. Found by opening the site once; kept until a restart."""
-    if h not in signin_at:
-        st, out = open_page("public", f"https://{h}/")
-        if st != "ok":
-            return f"https://{h}/"  # not kept: next time it looks again
-        s = out.get("signin") or ""
-        m, host = KEYCLOAK.match(s), s.startswith("https://") and urllib.parse.urlsplit(s).netloc.rpartition("@")[2]  # never user@
-        signin_at[h] = m[1] + "/account" if m else f"https://{host or h}/"
-    return signin_at[h]
+    """Where the owner copies the cookies from: the login service the site checks quietly (a Keycloak account page, or
+    a login site under the same domain), else the site itself, also for Google, Microsoft and the like (the site keeps
+    its own cookie; theirs would open the owner's whole account). A found one is kept until a restart."""
+    if h in signin_at:
+        return signin_at[h]
+    st, out = open_page("public", f"https://{h}/")
+    m, o = KEYCLOAK.match(s := out.get("signin") or ""), host_of(s)
+    if page := m[1] + "/account" if m else o.split(".")[-2:] == h.split(".")[-2:] and f"https://{o}/":
+        signin_at[h] = page
+    return page or f"https://{h}/"
 
 
 def cookies_how(r):
@@ -547,8 +547,8 @@ def cookies_how(r):
     if not n and h not in a["sites"] and not any(h in v["hosts"] for v in a["logins"].values()):
         return refused(f"no website {h}")
     page, (k, v, go, back) = signin_page(h), ("name", n, "/accounts/more", "/account") if n else ("site", h, "/accounts/cookies", "/website")
-    other = "" if host_of(page) == h else (f" It signs in at {host_of(page)}: those cookies also open other sites that sign in there."
-                                           f" If you don't know {host_of(page)}, export on {h} itself.")
+    o = host_of(page)
+    other = "" if o == h else f" It signs in at {o}: those cookies also open other sites that sign in there. If you don't know {o}, export on {h} itself."
     return said(f"In Chrome, open {page} (sign in there if it asks), export its cookies with the cookie extension "
                 f"(e.g. Get cookies.txt LOCALLY), then tap Send the file and attach it.{other}",
                 [btn(go, "Send the file", **{k: v}), btn(back, f"‹ {v}", **{k: v})])
