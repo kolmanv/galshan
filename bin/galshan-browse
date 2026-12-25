@@ -13,6 +13,7 @@ import hashlib
 import ipaddress
 import json
 import os
+import re
 import socket
 import sys
 import urllib.parse
@@ -25,6 +26,7 @@ LINKS_MAX = 150
 JSON_MAX = 10              # captured JSON answers
 JSON_BYTES = 30000         # per answer
 SKIP = {"image", "media", "font"}
+SIGNIN = re.compile(r"/protocol/openid-connect/|[?&]prompt=none(&|$)")  # a login service the page checks quietly: the sign-in lives there
 
 
 def private(host):
@@ -81,7 +83,7 @@ def main():
         print(json.dumps({"error": "only public internet addresses (not this machine or the local network)"}))
         return
     blocked = {"forms": 0, "private": 0}
-    captured, sending = [], []  # sending: the site galshan's own login form goes to, while it does
+    captured, sending, signin = [], [], []  # sending: the site galshan's own login form goes to, while it does
 
     def route(r):
         q = r.request
@@ -90,6 +92,8 @@ def main():
             return r.abort("blockedbyclient")
         if q.resource_type in SKIP:
             return r.abort("blockedbyclient")
+        if not signin and SIGNIN.search(q.url):
+            signin.append(q.url[:500])
         if not q.url.startswith(("http://", "https://", "data:", "blob:")) or (
                 q.url.startswith("http") and not allowed_url(q.url)):
             blocked["private"] += 1
@@ -159,7 +163,7 @@ def main():
                 uniq.append({"text": t, "url": h[:500]})
         out = {"url": page.url, "status": resp.status if resp else None, "title": page.title()[:300],
                "text": text[:TEXT_MAX], "text_cut": len(text) > TEXT_MAX, "links": uniq[:LINKS_MAX],
-               "blocked": blocked, **({"moved_to": page.url[:500]} if site(page.url) != site(url) else {})}  # it ended on another site
+               "blocked": blocked, **({"signin": signin[0]} if signin else {}), **({"moved_to": page.url[:500]} if site(page.url) != site(url) else {})}  # it ended on another site
         if want_json:
             out["json"] = captured[:JSON_MAX]
         if login:

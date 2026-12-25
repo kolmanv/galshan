@@ -5,8 +5,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 D, answers, asked = tempfile.mkdtemp(), [], []
 os.makedirs(f"{D}/state")
 with open(f"{D}/fakebrowse", "w") as f:
-    f.write("#!/usr/bin/env python3\nimport json,sys; r=json.loads(sys.stdin.read()); print(json.dumps({'url':r['url'],'status':200,'title':'t',"
-            "'text':'ok','links':[],'blocked':{},'got_site':r['site'],'got_login':bool(r.get('login'))}))\n")
+    f.write("#!/usr/bin/env python3\nimport json,sys; r=json.loads(sys.stdin.read()); L=r.get('login') or {}\n"  # signed in: a sid cookie or a password
+            "me=L.get('password') or any(c['name']=='sid' for c in L.get('cookies',[]))\n"
+            "sso={'signin':'https://login.example/auth/realms/main/protocol/openid-connect/auth?client_id=x&prompt=none'} if '//sso.example' in r['url'] else {}\n"
+            "print(json.dumps({'url':r['url'],'status':200,'title':'t','text':'ok'+' as you'*bool(me),'links':[],'blocked':{},'got_site':r['site'],'got_login':bool(L),**sso}))\n")
 os.chmod(f"{D}/fakebrowse", 0o755)
 API = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bin", "galshan-api")
 class Ask(BaseHTTPRequestHandler):
@@ -59,7 +61,8 @@ try:
     o = browse("https://blog.example/?u=https://evil.example/x"); check("embedded address on a new site refused", "evil.example" in o.get("error", ""))
     o = browse("https://blog.example/", login={"user": "x"}); check("assistant can't pass a login", "no login field" in o.get("error", ""))
     st, o = call("OWN", "POST", "/accounts/cookies", {"site": "shop.example", "name": "t-one", "cookies": "x\tTRUE\t/\tTRUE\t0\t_ga\t1"}); check("tracker-only cookies refused", st == 400 and "tracking" in o["error"])
-    st, o = call("OWN", "POST", "/accounts/cookies", {"site": "shop.example", "name": "t-one", "cookies": ".shop.example\tTRUE\t/\tTRUE\t0\tsid\tSECRET1"}); check("cookies account saved", st == 200 and "t-one saved" in o["next"]["text"])
+    st, o = call("OWN", "POST", "/accounts/cookies", {"site": "shop.example", "name": "t-one", "cookies": ".shop.example\tTRUE\t/\tTRUE\t0\tsid\tSECRET1"}); check("cookies account saved, and checked: signed in", st == 200 and "t-one saved" in o["next"]["text"] and "Signed in ✓" in o["next"]["text"]
+          and [a["title"] for a in o["next"]["actions"]][0] == "Add cookies")
     st, o = call("OWN", "POST", "/accounts/password", {"site": "shop.example", "name": "t-two", "page": "https://evil.example/login", "user": "u", "password": "p"}); check("password page off-site refused", st == 400)
     st, o = call("OWN", "POST", "/accounts/password", {"site": "shop.example", "name": "t-two", "page": "https://shop.example/login", "user": "u", "password": "p"}); check("password account saved", st == 200)
     o = browse("https://shop.example/"); check("two accounts fit: must name one", "several accounts" in o.get("error", ""))
@@ -69,7 +72,7 @@ try:
     check("accounts tool: names and sites, no secrets", "t-one" in t and "shop.example" in t and "SECRET1" not in t and '"p"' not in t)
     _, f = call("OWN", "GET", "/features"); fs = {x["name"]: x for x in f["features"]}
     check("the menu: Status, Websites, Add website; the rest only under a website", [k for k, x in fs.items() if "x-menu" not in x and k in ("status", "websites", "websites-add", "website", "accounts-remove")] == ["status", "websites", "websites-add"]
-          and fs["accounts-password"]["input"]["properties"]["password"].get("x-secret"))
+          and fs["accounts-password"]["input"]["properties"]["password"].get("x-secret") and list(fs["accounts-cookies"]["input"]["properties"]) == ["site", "cookies", "name"])
     _, w = call("OWN", "GET", "/websites"); acts = {a["title"]: a for a in w["next"]["actions"]}
     check("websites: a button each, 🔑 its accounts, blocked last", list(acts)[-1] == "news.example ⛔" and acts["shop.example ✓ 🔑2"]["args"] == {"site": "shop.example"})
     _, w = call("OWN", "GET", "/website?site=shop.example"); acts = {a["title"]: a for a in w["next"]["actions"]}
@@ -85,9 +88,22 @@ try:
     st, o = call("OWN", "POST", "/accounts/rename", {"name": "t-one", "new": "t-two"}); check("rename to a taken name refused", st == 400)
     st, o = call("OWN", "POST", "/accounts/rename", {"name": "t-one", "new": "work"}); check("rename -> old session gone", st == 200 and not os.path.exists(f"{D}/state/t-one-aaaaaaaaaaaa.json"))
     st, o = call("OWN", "POST", "/accounts/more", {"name": "work", "cookies": ".auth.example\tTRUE\t/\tTRUE\t0\tkc\tSECRET2"}); check("add another site's cookies", st == 200 and "auth.example" in o["next"]["text"])
+    st, o = call("OWN", "POST", "/accounts/cookies", {"site": "shop.example", "name": "t-out", "cookies": ".shop.example\tTRUE\t/\tTRUE\t0\tlang\the"})
+    check("cookies that don't sign in: says it still looks signed out", st == 200 and "still looks signed out" in o["next"]["text"])
+    call("OWN", "POST", "/accounts/remove", {"name": "t-out"})
+    st, o = call("OWN", "POST", "/accounts/cookies", {"site": "shop.example", "name": "t-c", "cookies": ".shop.example\tTRUE\t/\tTRUE\t0\tcrisp-client%2Fsession\tv"})
+    check("the chat widget's cookie alone refused", st == 400 and "tracking" in o["error"])
+    call("OWN", "POST", "/websites/add", {"site": "sso.example"})
+    _, o = call("OWN", "GET", "/accounts/cookies/how?site=sso.example"); acts = o["next"]["actions"]
+    check("cookies: a site with a login service: copy them from its account page", "https://login.example/auth/realms/main/account" in o["next"]["text"]
+          and acts[0] == {"name": "accounts-cookies", "title": "Send the file", "args": {"site": "sso.example"}} and acts[1]["title"] == "‹ sso.example")
+    _, o = call("OWN", "GET", "/accounts/cookies/how?site=shop.example"); check("cookies: a plain site: copy them from the site", "open https://shop.example/ " in o["next"]["text"])
+    _, o = call("OWN", "GET", "/accounts/more/how?name=work"); acts = o["next"]["actions"]
+    check("add cookies: where from, then the file for that account", "https://shop.example/" in o["next"]["text"] and acts[0] == {"name": "accounts-more", "title": "Send the file", "args": {"name": "work"}})
+    check("where-from: unknown account or website refused", call("OWN", "GET", "/accounts/more/how?name=zz")[0] == 400 == call("OWN", "GET", "/accounts/cookies/how?site=zz.example")[0])
     st, o = call("OWN", "POST", "/websites/add", {"site": "https://www.shop.example/x"}); check("add website (www and path folded)", st == 200 and "shop.example is allowed" in o["next"]["text"])
     st, o = call("OWN", "POST", "/websites/remove", {"site": "shop.example"}); check("remove website takes its accounts", "work" in o["next"]["text"] and "t-two" in o["next"]["text"])
-    _, w = call("OWN", "GET", "/websites"); w = w["next"]["text"]; acts = [x["title"] for x in call("OWN", "GET", "/websites")[1]["next"]["actions"]]; check("websites list", "2 websites" in w and acts == ["blog.example ✓", "news.example ⛔"])
+    _, w = call("OWN", "GET", "/websites"); w = w["next"]["text"]; acts = [x["title"] for x in call("OWN", "GET", "/websites")[1]["next"]["actions"]]; check("websites list", "3 websites" in w and acts == ["blog.example ✓", "sso.example ✓", "news.example ⛔"])
     check("accounts file owner-only", oct(os.stat(f"{D}/state/accounts.json").st_mode & 0o777) == "0o600")
     st, o = call("OWN", "POST", "/websites/unblock", {"site": "news.example"}); answers[:] = [1]; o = browse("https://news.example/d"); check("unblocked site asks again", o.get("status") == 200)
     check("status still works", call("OWN", "GET", "/status")[1]["next"]["text"].startswith("Running:"))

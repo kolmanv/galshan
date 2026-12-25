@@ -280,6 +280,26 @@ def record(caller, site, host, status, started, size=0):
             f.write(json.dumps(r) + "\n")
 
 
+def open_page(site, url, login=None, want_json=False):
+    """One page in the browser -> what it shows; on failure {"error", "status_": busy | timeout | failed | error}."""
+    if not BROWSERS.acquire(timeout=60):
+        return {"error": "galshan is busy; try again in a minute", "status_": "busy"}
+    try:
+        r = subprocess.run([S["BROWSE"]] if S["BROWSE_AS"] == "-" else ["sudo", "-n", "-u", f"galshan-{site}", S["BROWSE"]],
+                           input=json.dumps({"url": url, "json": want_json, "site": site, "login": login}).encode(),
+                           capture_output=True, timeout=100)
+    except subprocess.TimeoutExpired:
+        return {"error": "the page took too long", "status_": "timeout"}
+    finally:
+        BROWSERS.release()
+    try:
+        out = json.loads(r.stdout.decode().strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        print(f"browse failed: {r.stderr.decode(errors='replace')[-500:]}", file=sys.stderr)
+        return {"error": "the browser failed", "status_": "failed"}
+    return {**out, "status_": "error"} if "error" in out else out
+
+
 def browse(caller, sites, req):
     started = time.time()
     url, site = str(req.get("url") or "").strip(), str(req.get("site") or "public")
@@ -306,27 +326,9 @@ def browse(caller, sites, req):
         if not ask_owner(caller, host, guard_site.get(caller, "?")):
             record(caller, site, host, "denied", started)
             return 403, {"error": "the owner didn't allow a public page right after a protected read"}
-    if not BROWSERS.acquire(timeout=60):
-        record(caller, site, host, "busy", started)
-        return 503, {"error": "galshan is busy; try again in a minute"}
-    try:
-        r = subprocess.run([S["BROWSE"]] if S["BROWSE_AS"] == "-" else ["sudo", "-n", "-u", f"galshan-{site}", S["BROWSE"]],
-                           input=json.dumps({"url": url, "json": bool(req.get("json")), "site": site, "login": req.get("login")}).encode(),
-                           capture_output=True, timeout=100)
-    except subprocess.TimeoutExpired:
-        record(caller, site, host, "timeout", started)
-        return 504, {"error": "the page took too long"}
-    finally:
-        BROWSERS.release()
-    try:
-        out = json.loads(r.stdout.decode().strip().splitlines()[-1])
-    except (ValueError, IndexError):
-        record(caller, site, host, "failed", started)
-        print(f"browse failed: {r.stderr.decode(errors='replace')[-500:]}", file=sys.stderr)
-        return 502, {"error": "the browser failed"}
-    if "error" in out:
-        record(caller, site, host, "error", started)
-        return 422, out
+    if (st := (out := open_page(site, url, req.get("login"), bool(req.get("json")))).pop("status_", "ok")) != "ok":
+        record(caller, site, host, st, started)
+        return {"busy": 503, "timeout": 504, "failed": 502}.get(st, 422), out
     if site != "public":
         guard_until[caller], guard_site[caller] = time.time() + GUARD, site
     record(caller, site, host, "ok", started, len(out.get("text", "")))
@@ -337,9 +339,10 @@ def browse(caller, sites, req):
 
 ACCOUNTS = os.path.join(S["STATE"], "accounts.json")  # {"sites": [allowed websites], "logins": {name: {hosts, ...}}}
 EMBEDDED = re.compile(r"(?i)(?:https?:[/\\]*|(?<==)//)([^\s/\\?&#\"'<>]+)")  # an address inside an address (a bare host isn't caught)
-TRACKERS = ("_ga", "_gid", "_gat", "_gcl", "_fbp", "_fbc", "_hj", "_clck", "_clsk", "_uet", "_tt", "__utm", "_pk_", "_scid", "_rdt")
+TRACKERS = ("_ga", "_gid", "_gat", "_gcl", "_fbp", "_fbc", "_hj", "_clck", "_clsk", "_uet", "_tt", "__utm", "_pk_", "_scid", "_rdt", "crisp-client")
+KEYCLOAK = re.compile(r"(https://[^/?#]+/(?:[^?#]*/)?realms/[^/?#]+)/protocol/openid-connect/")  # a Keycloak login service
 HINT = 1800  # seconds after an account's page in which a new site's question names it
-denied, last_read, accounts_lock = {}, ["", 0], threading.Lock()  # host -> until when the owner's Deny holds; the last account read
+denied, last_read, accounts_lock, signin_at = {}, ["", 0], threading.Lock(), {}  # host -> until when the owner's Deny holds; the last account read; host -> where its sign-in lives
 
 
 def accounts():
@@ -423,7 +426,7 @@ def gate(req):
         if not on_site(host, login):
             return f"the {name} account is only for {', '.join(login['hosts'])}"
         last_read[:] = [name, time.time()]
-        return name, {k: login[k] for k in ("page", "user", "password", "cookies") if k in login}
+        return name, login_of(login)
     if host in a["sites"]:
         return "public", None
     if denied.get(host, 0) > time.time():
@@ -440,6 +443,10 @@ def gate(req):
     elif choice != 1:  # Deny: an hour; no answer: 10 minutes, so an away owner isn't asked again and again
         denied[host] = time.time() + (3600 if choice == 2 else 600)
     return ("public", None) if choice in (0, 1) else "the owner didn't allow this site"
+
+
+def login_of(v):
+    return {k: v[k] for k in ("page", "user", "password", "cookies") if k in v}  # what the browser gets
 
 
 def forget_session(name):
@@ -500,8 +507,46 @@ def sign_in(r, entry):
     change(lambda a: a["logins"].update({n: {"hosts": [h], **entry}}))
     forget_session(n)
     on = sorted({c["domain"].lstrip(".") for c in entry.get("cookies", [])})
-    return said(f"Account {n} saved for {h}" + (f" (cookies of {', '.join(on)})" if on else "") + ": your assistant can read its pages as you."
-                + (" If it signs in on another site, use Add cookies for that site's too." if on else ""))
+    return said(f"Account {n} saved for {h}" + (f" (cookies of {', '.join(on)})" if on else "") + ". " + signed_in(n), account_buttons(n))
+
+
+def signed_in(n):
+    """The site's front page as the account and as a stranger: the same text means the sign-in didn't take."""
+    v = accounts()["logins"][n]
+    url = f"https://{v['hosts'][0]}/"
+    me, anon = open_page(n, url, login_of(v)), open_page("public", url)
+    if err := me.get("error") or anon.get("error"):
+        return f"Couldn't check the sign-in ({err})."
+    if me.get("text") != anon.get("text") and me.get("logged_in", True):
+        return "Signed in ✓: your assistant reads it as you."
+    return f"But {v['hosts'][0]} still looks signed out: tap Add cookies to see where to copy them from."
+
+
+def signin_page(h):
+    """Where the owner copies the cookies from: the login service the site checks quietly (its account page for
+    Keycloak), else the site itself. Found by opening the site once; kept until a restart."""
+    if h not in signin_at:
+        out = open_page("public", f"https://{h}/")
+        if "error" in out:
+            return f"https://{h}/"  # not kept: next time it looks again
+        u = out.get("signin") or ""
+        m = KEYCLOAK.match(u)
+        signin_at[h] = m[1] + "/account" if m else "{0.scheme}://{0.netloc}/".format(urllib.parse.urlsplit(u)) if u.startswith("https://") else f"https://{h}/"
+    return signin_at[h]
+
+
+def cookies_how(r):
+    """Where to copy the cookies from, then the button that takes the file (a new account, or more for one)."""
+    n, a = str(r.get("name") or ""), accounts()
+    if n and n not in a["logins"]:
+        return refused(f"no account called {n}")
+    h = a["logins"][n]["hosts"][0] if n else str(r.get("site") or "")
+    if not n and h not in a["sites"] and not any(h in v["hosts"] for v in a["logins"].values()):
+        return refused(f"no website {h}")
+    return said(f"In Chrome, open {signin_page(h)} (sign in there if it asks), export its cookies with the cookie extension "
+                "(e.g. Get cookies.txt LOCALLY), then tap Send the file and attach it.",
+                [btn("/accounts/more", "Send the file", name=n) if n else btn("/accounts/cookies", "Send the file", site=h),
+                 btn("/account", f"‹ {n}", name=n) if n else btn("/website", f"‹ {h}", site=h)])
 
 
 def password_login(r):
@@ -529,7 +574,7 @@ def more_cookies(r):
     if err := change(add):
         return refused(err)
     forget_session(n)
-    return said(f"Account {n} now has cookies of {', '.join(sorted({c['domain'].lstrip('.') for c in cs}))} too.")
+    return said(f"Account {n} now has cookies of {', '.join(sorted({c['domain'].lstrip('.') for c in cs}))} too. " + signed_in(n), account_buttons(n))
 
 
 def rename(r):
@@ -617,11 +662,17 @@ def website(r):
     if h not in a["sites"] and not (mine or no):
         return refused(f"no website {h}")
     rows = [btn("/websites/unblock", "Unblock", site=h)] if no else [
-        btn("/accounts/password", "Sign in with a password", site=h), btn("/accounts/cookies", "Sign in with cookies", site=h),
+        btn("/accounts/password", "Sign in with a password", site=h), btn("/accounts/cookies/how", "Sign in with cookies", site=h),
         *[btn("/account", f"🔑 {k}", name=k) for k in mine], btn("/websites/remove", "Remove website", site=h)]
     return said(f"{h}: " + ("blocked for now." if no else "your assistant may read it. "
                             + (f"Accounts: {', '.join(mine)}." if mine else "No accounts: sign in to read it as you.")),
                 rows + [btn("/websites", "‹ Websites")])
+
+
+def account_buttons(n):
+    h = accounts()["logins"][n]["hosts"][0]
+    return [btn("/accounts/more/how", "Add cookies", name=n), btn("/accounts/rename", "Rename", name=n),
+            btn("/accounts/remove", "Remove", name=n), btn("/website", f"‹ {h}", site=h)]
 
 
 def account_menu(r):
@@ -630,8 +681,7 @@ def account_menu(r):
         return refused(f"no account called {n}")
     on = sorted({c["domain"].lstrip(".") for c in v.get("cookies", [])})
     return said(f"Account {n} on {', '.join(v['hosts'])}: " + "; ".join(["a password"] * bool(v.get("password")) + [f"cookies of {', '.join(on)}"] * bool(on)) + ".",
-                [btn("/accounts/more", "Add cookies", name=n), btn("/accounts/rename", "Rename", name=n),
-                 btn("/accounts/remove", "Remove", name=n), btn("/website", f"‹ {v['hosts'][0]}", site=v["hosts"][0])])
+                account_buttons(n))
 
 
 def accounts_tool(caller, sites, req):
@@ -891,8 +941,7 @@ def owner_actions():
     text = lambda d, **x: {"type": "string", "description": d, **x}
     site, account = {"site": text("Which website?")}, {"name": text("Which account?")}
     name = {"name": text("A short name for this account, e.g. work (letters, digits or -, up to 20); a name in use signs in again")}
-    file = {"cookies": text("Log in to the site in your browser, export its cookies (e.g. with the Get cookies.txt LOCALLY extension) "
-                            "and send the cookies.txt or JSON file", **{"x-file": True})}
+    file = {"cookies": text("The cookies.txt or JSON file the cookie extension exported", **{"x-file": True})}
     acts = [("GET", "/status", "Status", "Running or stopped, pages in the last 24 hours, the last 10", {}, owner_status)]
     if S["CALLER_KEY"]:  # a keeper's assistant ("logins"): its websites and accounts
         acts += [("GET", "/websites", "Websites", "The websites your assistant may read, and the blocked ones", {}, websites),
@@ -903,8 +952,10 @@ def owner_actions():
                  ("POST", "/accounts/password", "Sign in with a password", "Your assistant reads the site as you", {**site, **name,
                   "page": text("The login page's full address, starting with https://"), "user": text("The username"),
                   "password": text("The password", **{"x-secret": True})}, password_login),
-                 ("POST", "/accounts/cookies", "Sign in with cookies", "Your assistant reads the site as you", {**site, **name, **file},
+                 ("POST", "/accounts/cookies", "Sign in with cookies", "Your assistant reads the site as you", {**site, **file, **name},
                   lambda r: sign_in(r, lambda h: c if isinstance(c := cookies(r.get("cookies") or ""), str) else {"cookies": c})),
+                 ("GET", "/accounts/cookies/how", "Sign in with cookies", "Where to copy the cookies from", site, cookies_how),
+                 ("GET", "/accounts/more/how", "Add cookies", "Where to copy the cookies from", account, cookies_how),
                  ("POST", "/accounts/more", "Add cookies", "Another site's cookies for an account that signs in there", {**account, **file}, more_cookies),
                  ("POST", "/accounts/rename", "Rename account", "A new name for an account", {**account,
                   "new": text("Its new name (letters, digits or -, up to 20)")}, rename),
