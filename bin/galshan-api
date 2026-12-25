@@ -606,6 +606,8 @@ def websites(r, per=8):
 def website(r):
     h, a = str(r.get("site") or ""), accounts()
     mine, no = sorted(k for k, v in a["logins"].items() if h in v["hosts"]), h in blocked_now()
+    if h not in a["sites"] and not (mine or no):
+        return refused(f"no website {h}")
     rows = [go("/websites/unblock", "Unblock", site=h)] if no else [
         go("/accounts/password", "Sign in with a password", site=h), go("/accounts/cookies", "Sign in with cookies", site=h),
         *[go("/account", f"🔑 {k}", name=k) for k in mine], go("/websites/remove", "Remove website", site=h)]

@@ -79,6 +79,7 @@ try:
     _, w = call("OWN", "GET", "/account?name=t-one"); check("an account: its actions, its name given", [a["title"] for a in w["next"]["actions"]] == ["Add cookies", "Rename", "Remove", "‹ shop.example"]
           and all(a["args"] == {"name": "t-one"} for a in w["next"]["actions"][:3]) and "cookies of shop.example" in w["next"]["text"] and "SECRET" not in json.dumps(w))
     check("an unknown account refused", call("OWN", "GET", "/account?name=zz")[0] == 400)
+    check("an unknown website refused", call("OWN", "GET", "/website?site=zz.example")[0] == 400)
     open(f"{D}/state/t-one-aaaaaaaaaaaa.json", "w").write("{}")
     st, o = call("OWN", "POST", "/accounts/rename", {"name": "t-one", "new": "t-two"}); check("rename to a taken name refused", st == 400)
     st, o = call("OWN", "POST", "/accounts/rename", {"name": "t-one", "new": "work"}); check("rename -> old session gone", st == 200 and not os.path.exists(f"{D}/state/t-one-aaaaaaaaaaaa.json"))
