@@ -10,7 +10,7 @@ with open(f"{D}/fakebrowse", "w") as f:
             "sso={'//sso.example':'https://login.example/auth/realms/main/protocol/openid-connect/auth?client_id=x&prompt=none',"
             "'//oidc.example':'https://idp.example/authorize?client_id=x&prompt=none','//trick.example':'https://trick.example@evil.example/realms/x/protocol/openid-connect/auth'}\n"
             "sso={'signin':v for k,v in sso.items() if k in r['url']}\n"
-            "print(json.dumps({'url':r['url'],'status':200,'title':'t','text':'ok'+' as you'*bool(me),'links':[],'blocked':{},'got_site':r['site'],'got_login':bool(L),**sso}))\n")
+            "print(json.dumps({'url':r['url'],'status':200,'title':'t','text':'ok'+' as you'*bool(me),'links':[],'blocked':{},'got_site':r['site'],'got_login':bool(L),**({'logged_in':True} if L else {}),**sso}))\n")
 os.chmod(f"{D}/fakebrowse", 0o755)
 API = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bin", "galshan-api")
 class Ask(BaseHTTPRequestHandler):
@@ -113,6 +113,8 @@ try:
     _, w = call("OWN", "GET", "/websites"); w = w["next"]["text"]; acts = [x["title"] for x in call("OWN", "GET", "/websites")[1]["next"]["actions"]]; check("websites list", "3 websites" in w and acts == ["blog.example ✓", "sso.example ✓", "news.example ⛔"])
     check("accounts file owner-only", oct(os.stat(f"{D}/state/accounts.json").st_mode & 0o777) == "0o600")
     st, o = call("OWN", "POST", "/websites/unblock", {"site": "news.example"}); answers[:] = [1]; o = browse("https://news.example/d"); check("unblocked site asks again", o.get("status") == 200)
+    open(f"{D}/state/stopped", "w").close(); n = len(asked); o = browse("https://stopped-new.example/")
+    check("stopped: refused before asking the owner", "stopped" in o.get("error", "") and len(asked) == n); os.remove(f"{D}/state/stopped")
     check("status still works", call("OWN", "GET", "/status")[1]["next"]["text"].startswith("Running:"))
     for i in range(12): call("OWN", "POST", "/websites/add", {"site": f"p{i:02}.example"})
     _, w = call("OWN", "GET", "/websites"); t = [a["title"] for a in w["next"]["actions"]]

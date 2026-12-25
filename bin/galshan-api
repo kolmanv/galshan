@@ -280,11 +280,11 @@ def record(caller, site, host, status, started, size=0):
             f.write(json.dumps(r) + "\n")
 
 
-def open_page(site, url, login=None, want_json=False):
+def open_page(site, url, login=None, want_json=False, wait=60):
     """One page in the browser -> (ok | stopped | busy | timeout | failed | error, what it shows or {"error"})."""
     if os.path.exists(STOPPED):
         return "stopped", {"error": "galshan is stopped by the owner"}
-    if not BROWSERS.acquire(timeout=60):
+    if not BROWSERS.acquire(timeout=wait):
         return "busy", {"error": "galshan is busy; try again in a minute"}
     try:
         r = subprocess.run([S["BROWSE"]] if S["BROWSE_AS"] == "-" else ["sudo", "-n", "-u", f"galshan-{site}", S["BROWSE"]],
@@ -307,6 +307,9 @@ def browse(caller, sites, req):
     url, site = str(req.get("url") or "").strip(), str(req.get("site") or "public")
     u = urllib.parse.urlsplit(url)
     host = (u.hostname or "?")[:100]
+    if os.path.exists(STOPPED):  # before any question to the owner
+        record(caller, site, host, "stopped", started)
+        return 503, {"error": "galshan is stopped by the owner"}
     if u.scheme not in ("http", "https") or not u.hostname or len(url) > 4000:
         return 400, {"error": "give a full http(s) address"}
     if "logins" in sites:  # a keeper's assistant: the owner's websites and accounts decide
@@ -514,10 +517,10 @@ def signed_in(n):
     """The site's front page as the account and as a stranger: the same text means the sign-in didn't take."""
     v = accounts()["logins"][n]
     url = f"https://{v['hosts'][0]}/"
-    (_, me), (_, anon) = open_page(n, url, login_of(v)), open_page("public", url)
+    (_, me), (_, anon) = open_page(n, url, login_of(v), wait=10), open_page("public", url, wait=10)  # the keeper waits 5 minutes
     if err := me.get("error") or anon.get("error"):
         return f"Couldn't check the sign-in ({err})."
-    if me.get("text") != anon.get("text") and me.get("logged_in", True):
+    if me.get("text") != anon.get("text") and me.get("logged_in"):
         return "Looks signed in ✓: the page differs from what a stranger sees."
     return f"But {v['hosts'][0]} still looks signed out: " + ("tap Add cookies to see where to copy them from." if "cookies" in v else "check the login page, user and password.")
 
@@ -529,8 +532,9 @@ def signin_page(h):
         st, out = open_page("public", f"https://{h}/")
         if st != "ok":
             return f"https://{h}/"  # not kept: next time it looks again
-        u, m = urllib.parse.urlsplit(s := out.get("signin") or ""), KEYCLOAK.match(s)
-        signin_at[h] = m[1] + "/account" if m else f"https://{u.hostname}/" if u.scheme == "https" and u.hostname else f"https://{h}/"
+        s = out.get("signin") or ""
+        m, host = KEYCLOAK.match(s), s.startswith("https://") and urllib.parse.urlsplit(s).netloc.rpartition("@")[2]  # never user@
+        signin_at[h] = m[1] + "/account" if m else f"https://{host or h}/"
     return signin_at[h]
 
 
@@ -539,15 +543,15 @@ def cookies_how(r):
     n, a = str(r.get("name") or ""), accounts()
     if n and n not in a["logins"]:
         return refused(f"no account called {n}")
-    h = a["logins"][n]["hosts"][0] if n else str(r.get("site") or "")
+    h = a["logins"][n]["hosts"][0] if n else site_of(str(r.get("site") or ""))
     if not n and h not in a["sites"] and not any(h in v["hosts"] for v in a["logins"].values()):
         return refused(f"no website {h}")
-    page = signin_page(h)
-    other = "" if host_of(page) == h else f" It signs in at {host_of(page)}: those cookies also open other sites that sign in there."
+    page, (k, v, go, back) = signin_page(h), ("name", n, "/accounts/more", "/account") if n else ("site", h, "/accounts/cookies", "/website")
+    other = "" if host_of(page) == h else (f" It signs in at {host_of(page)}: those cookies also open other sites that sign in there."
+                                           f" If you don't know {host_of(page)}, export on {h} itself.")
     return said(f"In Chrome, open {page} (sign in there if it asks), export its cookies with the cookie extension "
                 f"(e.g. Get cookies.txt LOCALLY), then tap Send the file and attach it.{other}",
-                [btn("/accounts/more", "Send the file", name=n), btn("/account", f"‹ {n}", name=n)] if n else
-                [btn("/accounts/cookies", "Send the file", site=h), btn("/website", f"‹ {h}", site=h)])
+                [btn(go, "Send the file", **{k: v}), btn(back, f"‹ {v}", **{k: v})])
 
 
 def password_login(r):

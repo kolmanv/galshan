@@ -96,7 +96,7 @@ def main():
                 q.url.startswith("http") and not allowed_url(q.url)):
             blocked["private"] += 1
             return r.abort("blockedbyclient")
-        if not signin and SIGNIN.search(q.url) and site(urllib.parse.parse_qs(urllib.parse.urlsplit(q.url).query).get("redirect_uri", [""])[0]) == site(url):
+        if not signin and q.is_navigation_request() and SIGNIN.search(q.url) and site(urllib.parse.parse_qs(urllib.parse.urlsplit(q.url).query).get("redirect_uri", [""])[0]) == site(url):
             signin.append(q.url[:500])  # a sign-in request that comes back to this site: not some script's look-alike
         if q.is_navigation_request():
             try:
