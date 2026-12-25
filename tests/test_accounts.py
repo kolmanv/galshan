@@ -7,7 +7,9 @@ os.makedirs(f"{D}/state")
 with open(f"{D}/fakebrowse", "w") as f:
     f.write("#!/usr/bin/env python3\nimport json,sys; r=json.loads(sys.stdin.read()); L=r.get('login') or {}\n"  # signed in: a sid cookie or a password
             "me=L.get('password') or any(c['name']=='sid' for c in L.get('cookies',[]))\n"
-            "sso={'signin':'https://login.example/auth/realms/main/protocol/openid-connect/auth?client_id=x&prompt=none'} if '//sso.example' in r['url'] else {}\n"
+            "sso={'//sso.example':'https://login.example/auth/realms/main/protocol/openid-connect/auth?client_id=x&prompt=none',"
+            "'//oidc.example':'https://idp.example/authorize?client_id=x&prompt=none','//trick.example':'https://trick.example@evil.example/realms/x/protocol/openid-connect/auth'}\n"
+            "sso={'signin':v for k,v in sso.items() if k in r['url']}\n"
             "print(json.dumps({'url':r['url'],'status':200,'title':'t','text':'ok'+' as you'*bool(me),'links':[],'blocked':{},'got_site':r['site'],'got_login':bool(L),**sso}))\n")
 os.chmod(f"{D}/fakebrowse", 0o755)
 API = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bin", "galshan-api")
@@ -61,7 +63,7 @@ try:
     o = browse("https://blog.example/?u=https://evil.example/x"); check("embedded address on a new site refused", "evil.example" in o.get("error", ""))
     o = browse("https://blog.example/", login={"user": "x"}); check("assistant can't pass a login", "no login field" in o.get("error", ""))
     st, o = call("OWN", "POST", "/accounts/cookies", {"site": "shop.example", "name": "t-one", "cookies": "x\tTRUE\t/\tTRUE\t0\t_ga\t1"}); check("tracker-only cookies refused", st == 400 and "tracking" in o["error"])
-    st, o = call("OWN", "POST", "/accounts/cookies", {"site": "shop.example", "name": "t-one", "cookies": ".shop.example\tTRUE\t/\tTRUE\t0\tsid\tSECRET1"}); check("cookies account saved, and checked: signed in", st == 200 and "t-one saved" in o["next"]["text"] and "Signed in ✓" in o["next"]["text"]
+    st, o = call("OWN", "POST", "/accounts/cookies", {"site": "shop.example", "name": "t-one", "cookies": ".shop.example\tTRUE\t/\tTRUE\t0\tsid\tSECRET1"}); check("cookies account saved, and checked: signed in", st == 200 and "t-one saved" in o["next"]["text"] and "Looks signed in ✓" in o["next"]["text"]
           and [a["title"] for a in o["next"]["actions"]][0] == "Add cookies")
     st, o = call("OWN", "POST", "/accounts/password", {"site": "shop.example", "name": "t-two", "page": "https://evil.example/login", "user": "u", "password": "p"}); check("password page off-site refused", st == 400)
     st, o = call("OWN", "POST", "/accounts/password", {"site": "shop.example", "name": "t-two", "page": "https://shop.example/login", "user": "u", "password": "p"}); check("password account saved", st == 200)
@@ -97,7 +99,12 @@ try:
     _, o = call("OWN", "GET", "/accounts/cookies/how?site=sso.example"); acts = o["next"]["actions"]
     check("cookies: a site with a login service: copy them from its account page", "https://login.example/auth/realms/main/account" in o["next"]["text"]
           and acts[0] == {"name": "accounts-cookies", "title": "Send the file", "args": {"site": "sso.example"}} and acts[1]["title"] == "‹ sso.example")
-    _, o = call("OWN", "GET", "/accounts/cookies/how?site=shop.example"); check("cookies: a plain site: copy them from the site", "open https://shop.example/ " in o["next"]["text"])
+    _, o = call("OWN", "GET", "/accounts/cookies/how?site=shop.example"); check("cookies: a plain site: copy them from the site", "open https://shop.example/ " in o["next"]["text"] and "also open" not in o["next"]["text"])
+    check("cookies: a login service: says its cookies open other sites too", "It signs in at login.example" in call("OWN", "GET", "/accounts/cookies/how?site=sso.example")[1]["next"]["text"])
+    for s in ("oidc.example", "trick.example"): call("OWN", "POST", "/websites/add", {"site": s})
+    check("cookies: another login service: its own address", "open https://idp.example/ " in call("OWN", "GET", "/accounts/cookies/how?site=oidc.example")[1]["next"]["text"])
+    t = call("OWN", "GET", "/accounts/cookies/how?site=trick.example")[1]["next"]["text"]; check("cookies: a user@host address shows the real host", "open https://evil.example/ " in t and "trick.example@" not in t)
+    for s in ("oidc.example", "trick.example"): call("OWN", "POST", "/websites/remove", {"site": s})
     _, o = call("OWN", "GET", "/accounts/more/how?name=work"); acts = o["next"]["actions"]
     check("add cookies: where from, then the file for that account", "https://shop.example/" in o["next"]["text"] and acts[0] == {"name": "accounts-more", "title": "Send the file", "args": {"name": "work"}})
     check("where-from: unknown account or website refused", call("OWN", "GET", "/accounts/more/how?name=zz")[0] == 400 == call("OWN", "GET", "/accounts/cookies/how?site=zz.example")[0])
