@@ -503,7 +503,7 @@ def default_name(h, another=False):
     if len(mine := [k for k, v in L.items() if h in v["hosts"]]) == 1 and not another:
         return mine[0]
     base = re.sub(r"[^a-z0-9-]", "", h.split(".")[0])[:17] or "site"
-    return next(k for k in (base if i == 1 else f"{base}-{i}" for i in range(1, 1000)) if k not in L and k != "public")
+    return next(k for i in range(1, 1000) if (k := base + f"-{i}" * (i > 1)) not in L.keys() | {"public"})
 
 
 def sign_in(r, entry):
@@ -511,7 +511,7 @@ def sign_in(r, entry):
     h, n = site_of(str(r.get("site") or "")), str(r.get("name") or "").strip().lower()
     if not h:
         return refused("site: an address like example.com")
-    n = n or default_name(h)
+    n = n or default_name(h, bool(r.get("another")))
     if not re.fullmatch(r"[a-z0-9-]{1,20}", n) or n == "public":
         return refused("name: letters, digits or -, up to 20, e.g. work")
     if isinstance(entry := entry(h), str):
@@ -561,11 +561,15 @@ def cookies_how(r):
     page, (k, v, go, back) = signin_page(h), ("name", n, "/accounts/more", "/account") if n else ("site", h, "/accounts/cookies", "/website")
     o = host_of(page)
     other = "" if o == h else f" It signs in at {o}: those cookies also open other sites that sign in there. If you don't know {o}, export on {h} itself."
-    more = not n and not r.get("another") and any(h in x["hosts"] for x in a["logins"].values())  # signing in again, or a second account
-    return said(f"In Chrome, open {page} (sign in there if it asks), export its cookies with the cookie extension "
-                f"(e.g. Get cookies.txt LOCALLY) and send the file here.{other}",
-                [btn("/accounts/cookies/how", "As another account", site=h, another="1")] * more + [btn(back, f"‹ {v}", **{k: v})],
-                {**feature(go), "args": {k: v, **({"name": default_name(h, True)} if r.get("another") else {})}})
+    mine = [] if n or r.get("another") else sorted(x for x, y in a["logins"].items() if h in y["hosts"])
+    text = f"In Chrome, open {page} (sign in there if it asks), export its cookies with the cookie extension (e.g. Get cookies.txt LOCALLY) and send the file here."
+    back = [btn(back, f"‹ {v}", **{k: v})]
+    if len(mine) > 1:  # which one signs in again: a button each (only the file is asked then)
+        return said(f"{text}{other} Which account?", [btn("/accounts/cookies", f"🔑 {x}", site=h, name=x) for x in mine]
+                    + [btn("/accounts/cookies/how", "As another account", site=h, another="1")] + back)
+    return said(text + (f" It signs in again as {mine[0]}." if mine else "") + other,
+                ([btn("/accounts/cookies/how", "As another account", site=h, another="1")] if mine else []) + back,
+                {**feature(go), "args": {k: v, **({"another": "1"} if r.get("another") else {})}})  # the name is picked when the file comes
 
 
 def password_login(r):
@@ -938,7 +942,7 @@ def features(sites):
                        "expiration_time, is_password_protected, top_countries, recent_clicks.",
             "limits": "30 a minute."})
     if "owner" in sites:
-        f += [feature(p) for p in owner_actions()]
+        f += [feature(p, *v) for p, v in owner_actions().items()]
     return {"service": "galshan", "features": f}
 
 
@@ -983,9 +987,10 @@ def owner_actions():
     return {p: (m, t, s, i, fn) for m, p, t, s, i, fn in acts}
 
 
-def feature(p):
-    """An owner action as /features lists it (x-optional inputs aren't asked)."""
-    m, t, s, i, _ = owner_actions()[p]
+def feature(p, m=None, t=None, s=None, i=None, _=None):
+    """An owner action as /features lists it (x-optional inputs aren't asked); its table row, or looked up."""
+    if m is None:
+        m, t, s, i, _ = owner_actions()[p]
     return {"name": fname(p), "title": t, "method": m, "path": p, "summary": s, **({} if p in MENU else {"x-menu": False}),
             **({"input": {"type": "object", "properties": i, "required": [k for k, v in i.items() if not v.get("x-optional")]}} if i else {})}
 
