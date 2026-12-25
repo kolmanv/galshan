@@ -488,12 +488,22 @@ def cookies(text):
 MAX_LOGIN, TOO_MANY = 250000, "too many cookies: export only this site's (and its sign-in site's)"
 
 
-def said(text, actions=()):
-    return 200, {"next": {"text": text, "actions": list(actions)}}  # the keeper shows the text, and buttons
+def said(text, actions=(), then=None):
+    """The keeper shows the text and buttons; then: one of the owner's actions it starts right away, inputs given."""
+    return 200, {"next": {"text": text, "actions": list(actions), **({"action": then} if then else {})}}
 
 
 def refused(text):
     return 400, {"error": text}
+
+
+def default_name(h, another=False):
+    """No name given: the site's only account (signed in again), else (or another) the site's first word (events), -2 if taken."""
+    L = accounts()["logins"]
+    if len(mine := [k for k, v in L.items() if h in v["hosts"]]) == 1 and not another:
+        return mine[0]
+    base = re.sub(r"[^a-z0-9-]", "", h.split(".")[0])[:17] or "site"
+    return next(k for k in (base if i == 1 else f"{base}-{i}" for i in range(1, 1000)) if k not in L and k != "public")
 
 
 def sign_in(r, entry):
@@ -501,6 +511,7 @@ def sign_in(r, entry):
     h, n = site_of(str(r.get("site") or "")), str(r.get("name") or "").strip().lower()
     if not h:
         return refused("site: an address like example.com")
+    n = n or default_name(h)
     if not re.fullmatch(r"[a-z0-9-]{1,20}", n) or n == "public":
         return refused("name: letters, digits or -, up to 20, e.g. work")
     if isinstance(entry := entry(h), str):
@@ -550,9 +561,11 @@ def cookies_how(r):
     page, (k, v, go, back) = signin_page(h), ("name", n, "/accounts/more", "/account") if n else ("site", h, "/accounts/cookies", "/website")
     o = host_of(page)
     other = "" if o == h else f" It signs in at {o}: those cookies also open other sites that sign in there. If you don't know {o}, export on {h} itself."
+    more = not n and not r.get("another") and any(h in x["hosts"] for x in a["logins"].values())  # signing in again, or a second account
     return said(f"In Chrome, open {page} (sign in there if it asks), export its cookies with the cookie extension "
-                f"(e.g. Get cookies.txt LOCALLY), then tap Send the file and attach it.{other}",
-                [btn(go, "Send the file", **{k: v}), btn(back, f"‹ {v}", **{k: v})])
+                f"(e.g. Get cookies.txt LOCALLY) and send the file here.{other}",
+                [btn("/accounts/cookies/how", "As another account", site=h, another="1")] * more + [btn(back, f"‹ {v}", **{k: v})],
+                {**feature(go), "args": {k: v, **({"name": default_name(h, True)} if r.get("another") else {})}})
 
 
 def password_login(r):
@@ -669,8 +682,8 @@ def website(r):
     if h not in a["sites"] and not (mine or no):
         return refused(f"no website {h}")
     rows = [btn("/websites/unblock", "Unblock", site=h)] if no else [
-        btn("/accounts/password", "Sign in with a password", site=h), btn("/accounts/cookies/how", "Sign in with cookies", site=h),
-        *[btn("/account", f"🔑 {k}", name=k) for k in mine], btn("/websites/remove", "Remove website", site=h)]
+        btn("/accounts/cookies/how", "Sign in", site=h), *[btn("/account", f"🔑 {k}", name=k) for k in mine],
+        btn("/accounts/password", "Sign in with a password", site=h), btn("/websites/remove", "Remove website", site=h)]
     return said(f"{h}: " + ("blocked for now." if no else "your assistant may read it. "
                             + (f"Accounts: {', '.join(mine)}." if mine else "No accounts: sign in to read it as you.")),
                 rows + [btn("/websites", "‹ Websites")])
@@ -925,9 +938,7 @@ def features(sites):
                        "expiration_time, is_password_protected, top_countries, recent_clicks.",
             "limits": "30 a minute."})
     if "owner" in sites:
-        f += [{"name": fname(p), "title": t, "method": m, "path": p, "summary": s,
-               **({"input": {"type": "object", "properties": i, "required": list(i)}} if i else {}), **({} if p in MENU else {"x-menu": False})}
-              for p, (m, t, s, i, _) in owner_actions().items()]
+        f += [feature(p) for p in owner_actions()]
     return {"service": "galshan", "features": f}
 
 
@@ -947,6 +958,7 @@ def owner_actions():
     text = lambda d, **x: {"type": "string", "description": d, **x}
     site, account = {"site": text("Which website?")}, {"name": text("Which account?")}
     name = {"name": text("A short name for this account, e.g. work (letters, digits or -, up to 20); a name in use signs in again")}
+    optional = {"name": text("A short name for this account (else the site's, e.g. events); a name in use signs in again", **{"x-optional": True})}
     file = {"cookies": text("The cookies.txt or JSON file the cookie extension exported", **{"x-file": True})}
     acts = [("GET", "/status", "Status", "Running or stopped, pages in the last 24 hours, the last 10", {}, owner_status)]
     if S["CALLER_KEY"]:  # a keeper's assistant ("logins"): its websites and accounts
@@ -958,9 +970,9 @@ def owner_actions():
                  ("POST", "/accounts/password", "Sign in with a password", "Your assistant reads the site as you", {**site, **name,
                   "page": text("The login page's full address, starting with https://"), "user": text("The username"),
                   "password": text("The password", **{"x-secret": True})}, password_login),
-                 ("POST", "/accounts/cookies", "Sign in with cookies", "Your assistant reads the site as you", {**site, **file, **name},
+                 ("POST", "/accounts/cookies", "Sign in", "Your assistant reads the site as you", {**site, **file, **optional},
                   lambda r: sign_in(r, lambda h: c if isinstance(c := cookies(r.get("cookies") or ""), str) else {"cookies": c})),
-                 ("GET", "/accounts/cookies/how", "Sign in with cookies", "Where to copy the cookies from", site, cookies_how),
+                 ("GET", "/accounts/cookies/how", "Sign in", "Where to copy the cookies from", site, cookies_how),
                  ("GET", "/accounts/more/how", "Add cookies", "Where to copy the cookies from", account, cookies_how),
                  ("POST", "/accounts/more", "Add cookies", "Another site's cookies for an account that signs in there", {**account, **file}, more_cookies),
                  ("POST", "/accounts/rename", "Rename account", "A new name for an account", {**account,
@@ -969,6 +981,13 @@ def owner_actions():
                  ("POST", "/websites/remove", "Remove website", "It asks you again; its accounts go too", site, remove_site),
                  ("POST", "/websites/unblock", "Unblock", "A blocked website asks you again", site, unblock)]
     return {p: (m, t, s, i, fn) for m, p, t, s, i, fn in acts}
+
+
+def feature(p):
+    """An owner action as /features lists it (x-optional inputs aren't asked)."""
+    m, t, s, i, _ = owner_actions()[p]
+    return {"name": fname(p), "title": t, "method": m, "path": p, "summary": s, **({} if p in MENU else {"x-menu": False}),
+            **({"input": {"type": "object", "properties": i, "required": [k for k, v in i.items() if not v.get("x-optional")]}} if i else {})}
 
 
 TOOLS = {"browse": browse, "shorten": shorten, "stats": link_stats, "accounts": accounts_tool}  # a new feature: add it here too

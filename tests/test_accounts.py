@@ -78,7 +78,7 @@ try:
     _, w = call("OWN", "GET", "/websites"); acts = {a["title"]: a for a in w["next"]["actions"]}
     check("websites: a button each, 🔑 its accounts, blocked last", list(acts)[-1] == "news.example ⛔" and acts["shop.example ✓ 🔑2"]["args"] == {"site": "shop.example"})
     _, w = call("OWN", "GET", "/website?site=shop.example"); acts = {a["title"]: a for a in w["next"]["actions"]}
-    check("a website: sign in, its accounts, remove, back", list(acts) == ["Sign in with a password", "Sign in with cookies", "🔑 t-one", "🔑 t-two", "Remove website", "‹ Websites"]
+    check("a website: sign in, its accounts, remove, back", list(acts) == ["Sign in", "🔑 t-one", "🔑 t-two", "Sign in with a password", "Remove website", "‹ Websites"]
           and acts["🔑 t-one"] == {"name": "account", "title": "🔑 t-one", "args": {"name": "t-one"}} and "t-one, t-two" in w["next"]["text"])
     _, w = call("OWN", "GET", "/website?site=news.example"); check("a blocked website: Unblock", [a["title"] for a in w["next"]["actions"]] == ["Unblock", "‹ Websites"])
     _, w = call("OWN", "GET", "/account?name=t-one"); check("an account: its actions, its name given", [a["title"] for a in w["next"]["actions"]] == ["Add cookies", "Rename", "Remove", "‹ shop.example"]
@@ -98,7 +98,8 @@ try:
     call("OWN", "POST", "/websites/add", {"site": "sso.example"})
     _, o = call("OWN", "GET", "/accounts/cookies/how?site=sso.example"); acts = o["next"]["actions"]
     check("cookies: a site with a login service: copy them from its account page", "https://login.example/auth/realms/main/account" in o["next"]["text"]
-          and acts[0] == {"name": "accounts-cookies", "title": "Send the file", "args": {"site": "sso.example"}} and acts[1]["title"] == "‹ sso.example")
+          and [a["title"] for a in acts] == ["‹ sso.example"] and o["next"]["action"]["name"] == "accounts-cookies" and o["next"]["action"]["args"] == {"site": "sso.example"}
+          and o["next"]["action"]["input"]["required"] == ["site", "cookies"])
     _, o = call("OWN", "GET", "/accounts/cookies/how?site=shop.example"); check("cookies: a plain site: copy them from the site", "open https://shop.example/ " in o["next"]["text"] and "also open" not in o["next"]["text"])
     check("cookies: a login service: says its cookies open other sites too", "It signs in at login.example" in call("OWN", "GET", "/accounts/cookies/how?site=sso.example")[1]["next"]["text"])
     for s in ("oidc.example", "trick.example"): call("OWN", "POST", "/websites/add", {"site": s})
@@ -111,7 +112,13 @@ try:
     t = call("OWN", "GET", "/accounts/cookies/how?site=trick.example")[1]["next"]["text"]; check("cookies: a user@host address: never that host, the site itself", "open https://trick.example/ " in t and "evil" not in t)
     for s in ("oidc.example", "trick.example"): call("OWN", "POST", "/websites/remove", {"site": s})
     _, o = call("OWN", "GET", "/accounts/more/how?name=work"); acts = o["next"]["actions"]
-    check("add cookies: where from, then the file for that account", "https://shop.example/" in o["next"]["text"] and acts[0] == {"name": "accounts-more", "title": "Send the file", "args": {"name": "work"}})
+    check("add cookies: where from, then the file for that account", "https://shop.example/" in o["next"]["text"] and o["next"]["action"]["name"] == "accounts-more" and o["next"]["action"]["args"] == {"name": "work"})
+    st, o = call("OWN", "POST", "/accounts/cookies", {"site": "news2.example", "cookies": ".news2.example\tTRUE\t/\tTRUE\t0\tsid\tv"}); check("no name: the site's first word", st == 200 and "Account news2 saved" in o["next"]["text"])
+    st, o = call("OWN", "POST", "/accounts/cookies", {"site": "news2.example", "cookies": ".news2.example\tTRUE\t/\tTRUE\t0\tsid\tw"}); check("no name again: the site's only account signs in again", st == 200 and "Account news2 saved" in o["next"]["text"] and "news2-2" not in json.dumps(call("AST", "GET", "/accounts")[1]))
+    st, o = call("OWN", "POST", "/accounts/cookies", {"site": "news2.other", "cookies": ".news2.other\tTRUE\t/\tTRUE\t0\tsid\tv"}); check("no name, the word taken by another site: -2", st == 200 and "Account news2-2 saved" in o["next"]["text"])
+    _, o = call("OWN", "GET", "/accounts/cookies/how?site=news2.example"); check("a site with an account: As another account offered", [x["title"] for x in o["next"]["actions"]][0] == "As another account")
+    _, o = call("OWN", "GET", "/accounts/cookies/how?site=news2.example&another=1"); check("as another account: a new name given", o["next"]["action"]["args"] == {"site": "news2.example", "name": "news2-3"} and "As another account" not in json.dumps(o["next"]["actions"]))
+    for k in ("news2", "news2-2"): call("OWN", "POST", "/accounts/remove", {"name": k})
     check("where-from: unknown account or website refused", call("OWN", "GET", "/accounts/more/how?name=zz")[0] == 400 == call("OWN", "GET", "/accounts/cookies/how?site=zz.example")[0])
     st, o = call("OWN", "POST", "/websites/add", {"site": "https://www.shop.example/x"}); check("add website (www and path folded)", st == 200 and "shop.example is allowed" in o["next"]["text"])
     st, o = call("OWN", "POST", "/websites/remove", {"site": "shop.example"}); check("remove website takes its accounts", "work" in o["next"]["text"] and "t-two" in o["next"]["text"])
