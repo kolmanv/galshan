@@ -8,7 +8,7 @@ with open(f"{D}/fakebrowse", "w") as f:
     f.write("#!/usr/bin/env python3\nimport json,sys; r=json.loads(sys.stdin.read()); L=r.get('login') or {}\n"  # signed in: a sid cookie or a password
             "me=L.get('password') or any(c['name']=='sid' for c in L.get('cookies',[]))\n"
             "sso={'//sso.example':'https://login.example/auth/realms/main/protocol/openid-connect/auth?client_id=x&prompt=none',"
-            "'//oidc.example':'https://idp.example/authorize?client_id=x&prompt=none','//app.corp.example':'https://login.corp.example/authorize?prompt=none','//trick.example':'https://trick.example@evil.example/realms/x/protocol/openid-connect/auth'}\n"
+            "'//oidc.example':'https://idp.example/authorize?client_id=x&prompt=none','//app.corp.example':'https://login.corp.example/authorize?prompt=none','//shop.co.il':'https://login.other.co.il/authorize?prompt=none','//trick.example':'https://trick.example@evil.example/realms/x/protocol/openid-connect/auth'}\n"
             "sso={'signin':v for k,v in sso.items() if k in r['url']}\n"
             "print(json.dumps({'url':r['url'],'status':200,'title':'t','text':'ok'+' as you'*bool(me),'links':[],'blocked':{},'got_site':r['site'],'got_login':bool(L),**({'logged_in':True} if L else {}),**sso}))\n")
 os.chmod(f"{D}/fakebrowse", 0o755)
@@ -105,7 +105,9 @@ try:
     check("cookies: an outside login service (Google, Microsoft...): the site itself", "open https://oidc.example/ " in call("OWN", "GET", "/accounts/cookies/how?site=oidc.example")[1]["next"]["text"])
     call("OWN", "POST", "/websites/add", {"site": "app.corp.example"})
     check("cookies: a login site of the same domain: its address", "open https://login.corp.example/ " in call("OWN", "GET", "/accounts/cookies/how?site=app.corp.example")[1]["next"]["text"])
-    call("OWN", "POST", "/websites/remove", {"site": "app.corp.example"})
+    call("OWN", "POST", "/websites/remove", {"site": "app.corp.example"}); call("OWN", "POST", "/websites/add", {"site": "shop.co.il"})
+    check("cookies: another .co.il site isn't the same domain", "open https://shop.co.il/ " in call("OWN", "GET", "/accounts/cookies/how?site=shop.co.il")[1]["next"]["text"])
+    call("OWN", "POST", "/websites/remove", {"site": "shop.co.il"})
     t = call("OWN", "GET", "/accounts/cookies/how?site=trick.example")[1]["next"]["text"]; check("cookies: a user@host address: never that host, the site itself", "open https://trick.example/ " in t and "evil" not in t)
     for s in ("oidc.example", "trick.example"): call("OWN", "POST", "/websites/remove", {"site": s})
     _, o = call("OWN", "GET", "/accounts/more/how?name=work"); acts = o["next"]["actions"]

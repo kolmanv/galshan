@@ -96,16 +96,24 @@ def main():
                 q.url.startswith("http") and not allowed_url(q.url)):
             blocked["private"] += 1
             return r.abort("blockedbyclient")
-        if not signin and q.is_navigation_request() and SIGNIN.search(q.url) and site(urllib.parse.parse_qs(urllib.parse.urlsplit(q.url).query).get("redirect_uri", [""])[0]) == site(url):
-            signin.append(q.url[:500])  # a sign-in request that comes back to this site: not some script's look-alike
         if q.is_navigation_request():
             try:
                 f = q.frame
             except PWError:  # a pop-up's frame may not exist yet
                 return r.abort("blockedbyclient")
+            if not signin and SIGNIN.search(q.url) and own(f.parent_frame) and site(urllib.parse.parse_qs(urllib.parse.urlsplit(q.url).query).get("redirect_uri", [""])[0]) == site(url):
+                signin.append(q.url[:500])  # the site's own page or frame asks a login service to come back here: not an ad's look-alike
             if f.parent_frame is None and f != page.main_frame:  # no pop-ups
                 return r.abort("blockedbyclient")
         return r.continue_()
+
+    def own(f):
+        """The frame and all above it are this site's (or blank): an ad's frame can't plant a sign-in page."""
+        while f:
+            if site(f.url) not in ("", site(url)):
+                return False
+            f = f.parent_frame
+        return True
 
     def load(page, target):
         """Open a page (the browser follows its redirects) -> the response, or why it failed."""

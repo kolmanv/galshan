@@ -515,7 +515,8 @@ def sign_in(r, entry):
 
 def signed_in(n):
     """The site's front page as the account and as a stranger: the same text means the sign-in didn't take."""
-    v = accounts()["logins"][n]
+    if not (v := accounts()["logins"].get(n)):  # removed meanwhile
+        return "Couldn't check the sign-in (the account is gone)."
     url = f"https://{v['hosts'][0]}/"
     (_, me), (_, anon) = open_page(n, url, login_of(v), wait=10), open_page("public", url, wait=10)  # the keeper waits 5 minutes
     if err := me.get("error") or anon.get("error"):
@@ -531,9 +532,10 @@ def signin_page(h):
     its own cookie; theirs would open the owner's whole account). A found one is kept until a restart."""
     if h in signin_at:
         return signin_at[h]
-    st, out = open_page("public", f"https://{h}/")
-    m, o = KEYCLOAK.match(s := out.get("signin") or ""), host_of(s)
-    if page := m[1] + "/account" if m else o.split(".")[-2:] == h.split(".")[-2:] and f"https://{o}/":
+    _, out = open_page("public", f"https://{h}/")
+    o, up = host_of(s := out.get("signin") or ""), h.split(".", 1)[1] if h.count(".") > 1 else h  # its domain: kli.one for events.kli.one
+    same = o.endswith("." + up) and not re.fullmatch(r"(co|ac|org|gov|net|com|edu|muni)\.[a-z]{2}", up)  # never all of .co.il
+    if page := (m := KEYCLOAK.match(s)) and m[1] + "/account" or same and f"https://{o}/":
         signin_at[h] = page
     return page or f"https://{h}/"
 
