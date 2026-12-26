@@ -25,7 +25,8 @@ Rules it enforces, whatever the caller asks:
   shows page text, full addresses or tappable links: only site names and host names.
 
 In a container behind a keeper (CALLER_KEY, OWNER_KEY, ASK): the owner's websites and accounts live here
-(STATE/accounts.json); a new website asks the owner through the keeper (ASK: its /ask address); the owner manages
+(STATE/accounts.json); a new website asks the owner through the keeper (ASK: its /ask address; next to it, /offer: a Sign in button for a site
+read as a stranger); the owner manages
 them with the owner's actions listed in /features (the keeper shows them as buttons).
 
 Settings: /etc/galshan/galshan.env (KEY=value lines) or the environment: LISTEN (default 0.0.0.0:8790), CALLERS
@@ -335,6 +336,8 @@ def browse(caller, sites, req):
     if site != "public":
         guard_until[caller], guard_site[caller] = time.time() + GUARD, site
     record(caller, site, host, "ok", started, len(out.get("text", "")))
+    if "logins" in sites and site == "public" and out.get("signin"):  # public: no account fits this site
+        threading.Thread(target=offer_sign_in, args=(host_of(url),), daemon=True).start()
     return 200, out
 
 
@@ -345,6 +348,7 @@ EMBEDDED = re.compile(r"(?i)(?:https?:[/\\]*|(?<==)//)([^\s/\\?&#\"'<>]+)")  # a
 TRACKERS = ("_ga", "_gid", "_gat", "_gcl", "_fbp", "_fbc", "_hj", "_clck", "_clsk", "_uet", "_tt", "__utm", "_pk_", "_scid", "_rdt", "crisp-client")
 KEYCLOAK = re.compile(r"(https://[^/?#@]+/(?:[^?#]*/)?realms/[^/?#]+)/protocol/openid-connect/")  # a Keycloak login service
 HINT = 1800  # seconds after an account's page in which a new site's question names it
+offered = {}  # host -> when the owner was last offered to sign in there
 denied, last_read, accounts_lock, signin_at = {}, ["", 0], threading.Lock(), {}  # host -> until when the owner's Deny holds; the last account read; host -> where its sign-in lives
 
 
@@ -390,18 +394,35 @@ def allow(h):
     change(lambda a: a.update(sites=sorted({*a["sites"], h})))
 
 
+def to_keeper(url, body):
+    req = urllib.request.Request(url, json.dumps(body).encode(), {"Authorization": f"Bearer {S['OWNER_KEY']}", "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=150) as r:
+        return json.load(r)
+
+
 def ask_keeper(title, options):
     """The owner's answer through the keeper -> the index chosen, None (no answer), or why it couldn't ask."""
     try:
-        req = urllib.request.Request(S["ASK"], json.dumps({"title": title, "options": options}).encode(),
-                                     {"Authorization": f"Bearer {S['OWNER_KEY']}", "Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=150) as r:
-            c = json.load(r).get("choice")
-            return c if c is None or type(c) is int else "the keeper's answer wasn't a choice"
+        c = to_keeper(S["ASK"], {"title": title, "options": options}).get("choice")
+        return c if c is None or type(c) is int else "the keeper's answer wasn't a choice"
     except urllib.error.HTTPError as e:
         return "busy asking the owner; try again in a minute" if e.code == 429 else "can't reach the keeper to ask the owner"
     except (OSError, ValueError, AttributeError):
         return "can't reach the keeper to ask the owner"
+
+
+def offer_sign_in(h):
+    """An allowed site with a sign-in was read as a stranger: the owner gets a Sign in button, at most once a day per site."""
+    with lock:
+        if h not in accounts()["sites"] or time.time() - offered.get(h, 0) < 86400:
+            return
+        offered[h] = time.time()
+    try:
+        to_keeper(S["ASK"].removesuffix("/ask") + "/offer", {"title": f"{h} has a sign-in; your assistant reads it as a stranger. Sign in so it reads it as you?",
+                                                             "action": btn("/accounts/cookies/how", "Sign in", site=h)})
+    except (OSError, ValueError) as e:  # not shown (e.g. another offer a moment ago): the next read tries again
+        offered.pop(h, None)
+        print(f"sign-in offer for {h}: {e}", file=sys.stderr)
 
 
 def gate(req):

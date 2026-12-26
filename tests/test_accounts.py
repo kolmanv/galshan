@@ -2,7 +2,7 @@
 Run: python3 tests/test_accounts.py (no Docker, no network, no Chromium)."""
 import json, os, shutil, socket, subprocess, sys, tempfile, threading, time, urllib.request, urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-D, answers, asked = tempfile.mkdtemp(), [], []
+D, answers, asked, offers, offer_codes = tempfile.mkdtemp(), [], [], [], []
 os.makedirs(f"{D}/state")
 with open(f"{D}/fakebrowse", "w") as f:
     f.write("#!/usr/bin/env python3\nimport json,sys; r=json.loads(sys.stdin.read()); L=r.get('login') or {}\n"  # signed in: a sid cookie or a password
@@ -16,7 +16,10 @@ API = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bin", "gal
 class Ask(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def do_POST(self):
-        b = json.loads(self.rfile.read(int(self.headers["Content-Length"]))); asked.append((b, self.headers.get("Authorization")))
+        b = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == "/offer":
+            offers.append((b, self.headers.get("Authorization"))); self.send_response(offer_codes.pop(0) if offer_codes else 200); self.end_headers(); self.wfile.write(b"{}"); return
+        asked.append((b, self.headers.get("Authorization")))
         a = answers.pop(0) if answers else None
         if a == 429: self.send_response(429); self.end_headers(); return
         self.send_response(200); self.end_headers(); self.wfile.write(json.dumps({"choice": a}).encode())
@@ -102,7 +105,20 @@ try:
           and o["next"]["action"]["input"]["required"] == ["site", "cookies"])
     _, o = call("OWN", "GET", "/accounts/cookies/how?site=shop.example"); check("cookies: a plain site: copy them from the site", "open https://shop.example/ " in o["next"]["text"] and "also open" not in o["next"]["text"])
     check("cookies: a login service: says its cookies open other sites too", "It signs in at login.example" in call("OWN", "GET", "/accounts/cookies/how?site=sso.example")[1]["next"]["text"])
+    def offered(n, t=5):  # n offers came, and no more
+        end = time.time() + t
+        while len(offers) < n and time.time() < end: time.sleep(0.05)
+        time.sleep(0.4); return len(offers) == n
+    check("asking where the cookies are offers nothing", offered(0))
+    answers[:] = [1]; o = browse("https://oidc.example/"); check("a site read Just once: no sign-in offer", o.get("signin") and offered(0))
+    offer_codes[:] = [429]; o = browse("https://sso.example/x"); check("a site with a sign-in read as a stranger: the page comes, Sign in is offered", o.get("status") == 200 and offered(1)
+          and offers[0][1] == "Bearer OWN" and offers[0][0]["title"].startswith("sso.example has a sign-in") and offers[0][0]["action"] == {"name": "accounts-cookies-how", "title": "Sign in", "args": {"site": "sso.example"}})
+    browse("https://sso.example/"); check("the keeper was busy: offered again at the next read", offered(2))
+    browse("https://sso.example/"); check("then not again that day", offered(2))
+    browse("https://blog.example/"); check("a site without a sign-in: no offer", offered(2))
     for s in ("oidc.example", "trick.example"): call("OWN", "POST", "/websites/add", {"site": s})
+    call("OWN", "POST", "/accounts/cookies", {"site": "oidc.example", "name": "oidc", "cookies": ".oidc.example\tTRUE\t/\tTRUE\t0\tsid\tv"})
+    o = browse("https://oidc.example/"); check("read with an account: no offer", o.get("got_site") == "oidc" and offered(2)); call("OWN", "POST", "/accounts/remove", {"name": "oidc"})
     check("cookies: an outside login service (Google, Microsoft...): the site itself", "open https://oidc.example/ " in call("OWN", "GET", "/accounts/cookies/how?site=oidc.example")[1]["next"]["text"])
     call("OWN", "POST", "/websites/add", {"site": "app.corp.example"})
     check("cookies: another login site, even of the same domain: the site itself (only Keycloak is named)", "open https://app.corp.example/ " in call("OWN", "GET", "/accounts/cookies/how?site=app.corp.example")[1]["next"]["text"])
