@@ -7,7 +7,7 @@ os.makedirs(f"{D}/state")
 with open(f"{D}/fakebrowse", "w") as f:
     f.write("#!/usr/bin/env python3\nimport json,sys; r=json.loads(sys.stdin.read()); L=r.get('login') or {}\n"  # signed in: a sid cookie or a password
             "me=L.get('password') or any(c['name']=='sid' for c in L.get('cookies',[]))\n"
-            "sso={'//sso.example':'https://login.example/auth/realms/main/protocol/openid-connect/auth?client_id=x&prompt=none',"
+            "sso={'//own.example':'https://auth.own.example/realms/x/protocol/openid-connect/auth','//sso.example':'https://login.example/auth/realms/main/protocol/openid-connect/auth?client_id=x&prompt=none',"
             "'//oidc.example':'https://idp.example/authorize?client_id=x&prompt=none','//app.corp.example':'https://login.corp.example/authorize?prompt=none','//shop.co.il':'https://login.other.co.il/authorize?prompt=none','//trick.example':'https://trick.example@evil.example/realms/x/protocol/openid-connect/auth'}\n"
             "sso={'signin':v for k,v in sso.items() if k in r['url']}\n"
             "print(json.dumps({'url':r['url'],'status':200,'title':'t','text':'ok'+' as you'*bool(me),'links':[],'blocked':{},'got_site':r['site'],'got_login':bool(L),**({'logged_in':True} if L else {}),**sso}))\n")
@@ -104,6 +104,11 @@ try:
           and [a["title"] for a in acts] == ["‹ Cancel"] and o["next"]["action"]["name"] == "accounts-cookies" and o["next"]["action"]["args"] == {"site": "sso.example"}
           and o["next"]["action"]["input"]["required"] == ["site", "cookies"])
     check("a site that signs in elsewhere: no password option", [a["title"] for a in call("OWN", "GET", "/website?site=sso.example")[1]["next"]["actions"]] == ["Sign in with cookies", "Remove website", "‹ Websites"])
+    options = lambda h: [a["title"] for a in call("OWN", "GET", f"/website?site={h}")[1]["next"]["actions"]]
+    call("OWN", "POST", "/websites/add", {"site": "own.example"}); call("OWN", "GET", "/accounts/cookies/how?site=own.example")
+    check("a site that signs in on its own subdomain: a password still offered", "Sign in with a password" in options("own.example")); call("OWN", "POST", "/websites/remove", {"site": "own.example"})
+    st, o = call("OWN", "POST", "/accounts/password", {"site": "sso.example", "name": "sso", "page": "https://sso.example/login", "user": "u", "password": "p"})
+    check("a password account there: a new password can still be given", st == 200 and "Sign in with a password" in options("sso.example")); call("OWN", "POST", "/accounts/remove", {"name": "sso"})
     _, o = call("OWN", "GET", "/accounts/cookies/how?site=shop.example"); check("cookies: a plain site: copy them from the site", "open https://shop.example/ " in o["next"]["text"] and "also open" not in o["next"]["text"])
     check("cookies: a login service: says its cookies open other sites too", "It signs in at login.example" in call("OWN", "GET", "/accounts/cookies/how?site=sso.example")[1]["next"]["text"])
     def offered(n, t=5):  # n offers came, and no more

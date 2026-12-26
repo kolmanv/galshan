@@ -351,7 +351,7 @@ TRACKERS = ("_ga", "_gid", "_gat", "_gcl", "_fbp", "_fbc", "_hj", "_clck", "_cls
 KEYCLOAK = re.compile(r"(https://[^/?#@]+/(?:[^?#]*/)?realms/[^/?#]+)/protocol/openid-connect/")  # a Keycloak login service
 HINT = 1800  # seconds after an account's page in which a new site's question names it
 offered = {}  # host -> when the owner was last offered to sign in there
-elsewhere = set()  # hosts seen signing in on another site: a password (only for the site's own login page) can't work there
+elsewhere = set()  # hosts seen signing in on another site: a password (only for the site's own login page) likely can't work there
 denied, last_read, accounts_lock, signin_at = {}, ["", 0], threading.Lock(), {}  # host -> until when the owner's Deny holds; the last account read; host -> where its sign-in lives
 
 
@@ -567,7 +567,7 @@ def signed_in(n):
         return f"Couldn't check the sign-in ({err})."
     if me.get("text") != anon.get("text") and me.get("logged_in"):
         return "Looks signed in ✓: the page differs from what a stranger sees."
-    return f"But {v['hosts'][0]} still looks signed out: " + ("tap Add cookies to see where to copy them from." if "cookies" in v else "check the login page, user and password.")
+    return f"But {v['hosts'][0]} still looks signed out: " + ("tap Add cookies to see where to copy them from." if "cookies" in v or v["hosts"][0] in elsewhere else "check the login page, user and password.")
 
 
 def signin_page(h):
@@ -716,9 +716,10 @@ def website(r):
     mine, no = own_accounts(h), h in blocked_now()
     if h not in a["sites"] and not (mine or no):
         return refused(f"no website {h}")
+    pw = h not in elsewhere or any("password" in v for v in a["logins"].values() if v["hosts"][0] == h)  # one in use may need a new password
     rows = [btn("/websites/unblock", "Unblock", site=h)] if no else [
         btn("/accounts/cookies/how", "Sign in with cookies", site=h), *[btn("/account", f"🔑 {k}", name=k) for k in mine],
-        *[btn("/accounts/password", "Sign in with a password", site=h)] * (h not in elsewhere), btn("/websites/remove", "Remove website", site=h)]
+        *[btn("/accounts/password", "Sign in with a password", site=h)] * pw, btn("/websites/remove", "Remove website", site=h)]
     return said(f"{h}: " + ("blocked for now." if no else "your assistant may read it. "
                             + (f"Accounts: {', '.join(mine)}." if mine else "No accounts: sign in to read it as you.")),
                 rows + [btn("/websites", "‹ Websites")])
