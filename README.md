@@ -112,8 +112,8 @@ The `Dockerfile` runs galshan for one assistant behind a keeper (tachles v2): `C
 `OWNER_KEY` the owner's actions, `ASK` the keeper's `/ask` address. The owner's websites and accounts live in
 `/var/lib/galshan/accounts.json` (keep that directory on a volume): a new website asks the owner through the keeper
 (Allow / Just once / Deny); an account (a password or cookies from the owner's browser) is used only on its own site,
-by itself when it is the only one there. An allowed site that has a sign-in and no account gets the owner a Sign in button
-(the keeper's `/offer`), at most once a day per site. Approval covers the address asked for (and any address written inside
+by itself when it is the only one there. An allowed site without an account whose page quietly checks a login service (Keycloak
+and the like; not a plain login form) gets the owner a Sign in button (the keeper's `/offer`), at most once a day per site (or after a restart). Approval covers the address asked for (and any address written inside
 it); the page's own redirects and requests go on as in any browser. The assistant's tools are `browse` (with `account`) and `accounts` (names and
 sites, never secrets). The owner's actions are listed in `/features` with their inputs, and the keeper
 shows them as buttons: Status, Websites (a button per website, 8 a page) and Add website; a website's menu has its sign-ins
