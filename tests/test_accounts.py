@@ -67,7 +67,7 @@ try:
     o = browse("https://blog.example/", login={"user": "x"}); check("assistant can't pass a login", "no login field" in o.get("error", ""))
     st, o = call("OWN", "POST", "/accounts/cookies", {"site": "shop.example", "name": "t-one", "cookies": "x\tTRUE\t/\tTRUE\t0\t_ga\t1"}); check("tracker-only cookies refused", st == 400 and "tracking" in o["error"])
     st, o = call("OWN", "POST", "/accounts/cookies", {"site": "shop.example", "name": "t-one", "cookies": ".shop.example\tTRUE\t/\tTRUE\t0\tsid\tSECRET1"}); check("cookies account saved, and checked: signed in", st == 200 and "t-one saved" in o["next"]["text"] and "Looks signed in ✓" in o["next"]["text"]
-          and [a["title"] for a in o["next"]["actions"]][0] == "Add cookies")
+          and o["next"]["actions"] == [])
     st, o = call("OWN", "POST", "/accounts/password", {"site": "shop.example", "name": "t-two", "page": "https://evil.example/login", "user": "u", "password": "p"}); check("password page off-site refused", st == 400)
     st, o = call("OWN", "POST", "/accounts/password", {"site": "shop.example", "name": "t-two", "page": "https://shop.example/login", "user": "u", "password": "p"}); check("password account saved", st == 200)
     o = browse("https://shop.example/"); check("two accounts fit: must name one", "several accounts" in o.get("error", ""))
@@ -81,7 +81,7 @@ try:
     _, w = call("OWN", "GET", "/websites"); acts = {a["title"]: a for a in w["next"]["actions"]}
     check("websites: a button each, 🔑 its accounts, blocked last", list(acts)[-1] == "news.example ⛔" and acts["shop.example ✓ 🔑2"]["args"] == {"site": "shop.example"})
     _, w = call("OWN", "GET", "/website?site=shop.example"); acts = {a["title"]: a for a in w["next"]["actions"]}
-    check("a website: sign in, its accounts, remove, back", list(acts) == ["Sign in", "🔑 t-one", "🔑 t-two", "Sign in with a password", "Remove website", "‹ Websites"]
+    check("a website: sign in, its accounts, remove, back", list(acts) == ["Sign in with cookies", "🔑 t-one", "🔑 t-two", "Sign in with a password", "Remove website", "‹ Websites"]
           and acts["🔑 t-one"] == {"name": "account", "title": "🔑 t-one", "args": {"name": "t-one"}} and "t-one, t-two" in w["next"]["text"])
     _, w = call("OWN", "GET", "/website?site=news.example"); check("a blocked website: Unblock", [a["title"] for a in w["next"]["actions"]] == ["Unblock", "‹ Websites"])
     _, w = call("OWN", "GET", "/account?name=t-one"); check("an account: its actions, its name given", [a["title"] for a in w["next"]["actions"]] == ["Add cookies", "Rename", "Remove", "‹ shop.example"]
@@ -94,15 +94,16 @@ try:
     st, o = call("OWN", "POST", "/accounts/rename", {"name": "t-one", "new": "work"}); check("rename -> old session gone", st == 200 and not os.path.exists(f"{D}/state/t-one-aaaaaaaaaaaa.json"))
     st, o = call("OWN", "POST", "/accounts/more", {"name": "work", "cookies": ".auth.example\tTRUE\t/\tTRUE\t0\tkc\tSECRET2"}); check("add another site's cookies", st == 200 and "auth.example" in o["next"]["text"])
     st, o = call("OWN", "POST", "/accounts/cookies", {"site": "shop.example", "name": "t-out", "cookies": ".shop.example\tTRUE\t/\tTRUE\t0\tlang\the"})
-    check("cookies that don't sign in: says it still looks signed out", st == 200 and "still looks signed out" in o["next"]["text"])
+    check("cookies that don't sign in: says it still looks signed out", st == 200 and "still looks signed out" in o["next"]["text"] and o["next"]["actions"][0]["title"] == "Add cookies")
     call("OWN", "POST", "/accounts/remove", {"name": "t-out"})
     st, o = call("OWN", "POST", "/accounts/cookies", {"site": "shop.example", "name": "t-c", "cookies": ".shop.example\tTRUE\t/\tTRUE\t0\tcrisp-client%2Fsession\tv"})
     check("the chat widget's cookie alone refused", st == 400 and "tracking" in o["error"])
     call("OWN", "POST", "/websites/add", {"site": "sso.example"})
     _, o = call("OWN", "GET", "/accounts/cookies/how?site=sso.example"); acts = o["next"]["actions"]
     check("cookies: a site with a login service: copy them from its account page", "https://login.example/auth/realms/main/account" in o["next"]["text"]
-          and [a["title"] for a in acts] == ["‹ sso.example"] and o["next"]["action"]["name"] == "accounts-cookies" and o["next"]["action"]["args"] == {"site": "sso.example"}
+          and [a["title"] for a in acts] == ["‹ Cancel"] and o["next"]["action"]["name"] == "accounts-cookies" and o["next"]["action"]["args"] == {"site": "sso.example"}
           and o["next"]["action"]["input"]["required"] == ["site", "cookies"])
+    check("a site that signs in elsewhere: no password option", [a["title"] for a in call("OWN", "GET", "/website?site=sso.example")[1]["next"]["actions"]] == ["Sign in with cookies", "Remove website", "‹ Websites"])
     _, o = call("OWN", "GET", "/accounts/cookies/how?site=shop.example"); check("cookies: a plain site: copy them from the site", "open https://shop.example/ " in o["next"]["text"] and "also open" not in o["next"]["text"])
     check("cookies: a login service: says its cookies open other sites too", "It signs in at login.example" in call("OWN", "GET", "/accounts/cookies/how?site=sso.example")[1]["next"]["text"])
     def offered(n, t=5):  # n offers came, and no more

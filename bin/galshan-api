@@ -300,6 +300,8 @@ def open_page(site, url, login=None, want_json=False, wait=60):
     except (ValueError, IndexError):
         print(f"browse failed: {r.stderr.decode(errors='replace')[-500:]}", file=sys.stderr)
         return "failed", {"error": "the browser failed"}
+    if (at := host_of(out.get("signin") or "")) and not on_site(at, {"hosts": [host_of(url)]}):
+        elsewhere.add(host_of(url))
     return ("error" if "error" in out else "ok"), out
 
 
@@ -349,6 +351,7 @@ TRACKERS = ("_ga", "_gid", "_gat", "_gcl", "_fbp", "_fbc", "_hj", "_clck", "_cls
 KEYCLOAK = re.compile(r"(https://[^/?#@]+/(?:[^?#]*/)?realms/[^/?#]+)/protocol/openid-connect/")  # a Keycloak login service
 HINT = 1800  # seconds after an account's page in which a new site's question names it
 offered = {}  # host -> when the owner was last offered to sign in there
+elsewhere = set()  # hosts seen signing in on another site: a password (only for the site's own login page) can't work there
 denied, last_read, accounts_lock, signin_at = {}, ["", 0], threading.Lock(), {}  # host -> until when the owner's Deny holds; the last account read; host -> where its sign-in lives
 
 
@@ -545,7 +548,13 @@ def sign_in(r, entry):
     change(lambda a: a["logins"].update({n: {"hosts": [h], **entry}}))
     forget_session(n)
     on = sorted({c["domain"].lstrip(".") for c in entry.get("cookies", [])})
-    return said(f"Account {n} saved for {h}" + (f" (cookies of {', '.join(on)})" if on else "") + ". " + signed_in(n), account_buttons(n, h))
+    return saved(f"Account {n} saved for {h}" + (f" (cookies of {', '.join(on)})" if on else "") + ".", n, h)
+
+
+def saved(text, n, h):
+    """Signed in: done, no buttons; else what to do next, with the account's buttons."""
+    check = signed_in(n)
+    return said(f"{text} {check}", [] if "✓" in check else account_buttons(n, h))
 
 
 def signed_in(n):
@@ -587,7 +596,7 @@ def cookies_how(r):
     other = "" if o == h else f" It signs in at {o}: those cookies also open other sites that sign in there. If you don't know {o}, export on {h} itself."
     mine = [] if n else own_accounts(h)
     text = f"In Chrome, open {page} (sign in there if it asks), export its cookies with the cookie extension (e.g. Get cookies.txt LOCALLY)"
-    rows = ([btn(go, "As another account", site=h)] if mine else []) + [btn(back, f"‹ {v}", **{k: v})]  # only the file is asked
+    rows = ([btn(go, "As another account", site=h)] if mine else []) + [btn(back, "‹ Cancel", **{k: v})]  # only the file is asked
     if len(mine) > 1:  # which one signs in again: a button each (only the file is asked then)
         return said(f"{text}, tap the account, then send the file.{other}", [btn(go, f"🔑 {x}", site=h, name=x) for x in mine] + rows)
     return said(text + " and send the file here." + (f" It replaces {mine[0]}'s sign-in." if mine else "") + other, rows,
@@ -620,7 +629,7 @@ def more_cookies(r):
         return refused(err)
     forget_session(n)
     h = accounts()["logins"][n]["hosts"][0]  # before the check: it may be removed meanwhile
-    return said(f"Account {n} now has cookies of {', '.join(sorted({c['domain'].lstrip('.') for c in cs}))} too. " + signed_in(n), account_buttons(n, h))
+    return saved(f"Account {n} now has cookies of {', '.join(sorted({c['domain'].lstrip('.') for c in cs}))} too.", n, h)
 
 
 def rename(r):
@@ -708,8 +717,8 @@ def website(r):
     if h not in a["sites"] and not (mine or no):
         return refused(f"no website {h}")
     rows = [btn("/websites/unblock", "Unblock", site=h)] if no else [
-        btn("/accounts/cookies/how", "Sign in", site=h), *[btn("/account", f"🔑 {k}", name=k) for k in mine],
-        btn("/accounts/password", "Sign in with a password", site=h), btn("/websites/remove", "Remove website", site=h)]
+        btn("/accounts/cookies/how", "Sign in with cookies", site=h), *[btn("/account", f"🔑 {k}", name=k) for k in mine],
+        *[btn("/accounts/password", "Sign in with a password", site=h)] * (h not in elsewhere), btn("/websites/remove", "Remove website", site=h)]
     return said(f"{h}: " + ("blocked for now." if no else "your assistant may read it. "
                             + (f"Accounts: {', '.join(mine)}." if mine else "No accounts: sign in to read it as you.")),
                 rows + [btn("/websites", "‹ Websites")])
@@ -996,9 +1005,9 @@ def owner_actions():
                  ("POST", "/accounts/password", "Sign in with a password", "Your assistant reads the site as you", {**site, **name,
                   "page": text("The login page's full address, starting with https://"), "user": text("The username"),
                   "password": text("The password", **{"x-secret": True})}, password_login),
-                 ("POST", "/accounts/cookies", "Sign in", "Your assistant reads the site as you", {**site, **file, **optional},
+                 ("POST", "/accounts/cookies", "Sign in with cookies", "Your assistant reads the site as you", {**site, **file, **optional},
                   lambda r: sign_in(r, lambda h: c if isinstance(c := cookies(r.get("cookies") or ""), str) else {"cookies": c})),
-                 ("GET", "/accounts/cookies/how", "Sign in", "Where to copy the cookies from", site, cookies_how),
+                 ("GET", "/accounts/cookies/how", "Sign in with cookies", "Where to copy the cookies from", site, cookies_how),
                  ("GET", "/accounts/more/how", "Add cookies", "Where to copy the cookies from", account, cookies_how),
                  ("POST", "/accounts/more", "Add cookies", "Another site's cookies for an account that signs in there", {**account, **file}, more_cookies),
                  ("POST", "/accounts/rename", "Rename account", "A new name for an account", {**account,
