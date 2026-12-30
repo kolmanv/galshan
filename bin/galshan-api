@@ -90,7 +90,7 @@ lock = threading.Lock()
 def caller_of(header):
     key = header[7:].strip() if header.startswith("Bearer ") else ""
     if key and S["CALLER_KEY"] and hmac.compare_digest(key, S["CALLER_KEY"]):  # one caller, public pages (a container)
-        return "assistant", {"public", "logins"}
+        return "assistant", {"public", "logins", "shorten"}
     if key and S["OWNER_KEY"] and hmac.compare_digest(key, S["OWNER_KEY"]):  # the owner's actions (OWNER), e.g. from a menu
         return "owner", {"owner"}
     if not key or not os.path.exists(S["CALLERS"]):
@@ -159,13 +159,15 @@ def code(s):
 
 def ask_owner(caller, host, site=None, question=None, what="page"):
     """Ask the owner on Telegram (the leak guard, or a question of its own); wait up to 2 minutes; no answer is no."""
+    if question is None:
+        question = (f"{code(caller)} read {code(site)} {int((time.time() - (guard_until[caller] - GUARD)) / 60)} min "
+                    f"ago and now wants a public page on {code(host)}.\nAllow this one page?")
+    if S["ASK"]:  # behind a keeper: its question, in its own words (no Telegram bot here)
+        return ask_keeper(html.unescape(re.sub(r"</?code>", "", question)), ["Allow", "Deny"], wait=120) == 0
     rid = secrets.token_hex(6)
     ev = threading.Event()
     with lock:
         pending[rid] = {"event": ev, "allowed": False, "caller": caller, "host": host}
-    if question is None:
-        question = (f"{code(caller)} read {code(site)} {int((time.time() - (guard_until[caller] - GUARD)) / 60)} min "
-                    f"ago and now wants a public page on {code(host)}.\nAllow this one page?")
     msg = say(f"🔐 {question}",
               [{"text": "Allow", "callback_data": f"a:{rid}"}, {"text": "Deny", "callback_data": f"d:{rid}"}])
     ev.wait(120)

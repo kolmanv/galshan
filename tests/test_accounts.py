@@ -58,6 +58,13 @@ try:
     check("owner can't use the assistant's tools", call("OWN", "POST", "/browse", {"url": "https://a.example"})[0] == 403)
     _, tl = call("AST", "POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}); tools = {t["name"]: t for t in tl["result"]["tools"]}
     check("assistant tools: browse with account, accounts; no owner actions", "account" in tools["browse"]["inputSchema"]["properties"] and "accounts" in tools and "websites-add" not in tools)
+    check("assistant tools: short links too (shorten, stats)", "shorten" in tools and "stats" in tools)
+    def shorten(url):
+        _, out = call("AST", "POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "shorten", "arguments": {"url": url}}})
+        return json.loads(out["result"]["content"][0]["text"])
+    n = len(asked); answers[:] = [1]; o = shorten("https://u:p@files.example/x")
+    check("a short link for an address that is a key: the keeper asks, in plain words; Deny -> not made", len(asked) == n + 1 and asked[-1][0]["options"] == ["Allow", "Deny"]
+          and "files.example" in asked[-1][0]["title"] and "<code>" not in asked[-1][0]["title"] and "didn't allow" in o.get("error", "") and asked[-1][1] == "Bearer OWN")
     check("assistant can't call owner actions", call("AST", "POST", "/websites/add", {"site": "x.example"})[0] == 404)
     answers[:] = [1]; o = browse("https://news.example/a"); check("new site asks (For 10 minutes) -> read", o.get("got_site") == "public" and "news.example" in asked[-1][0]["title"] and asked[-1][1] == "Bearer OWN")
     n = len(asked); o = browse("https://news.example/b"); check("within the 10 minutes: no question, and not kept as a website", o.get("status") == 200 and len(asked) == n and "news.example" not in json.dumps(call("OWN", "GET", "/websites")[1]))
