@@ -117,7 +117,7 @@ and the like; not a plain login form) gets the owner a Sign in button (the keepe
 it); the page's own redirects and requests go on as in any browser. The assistant's tools are `browse` (with `account`) and `accounts` (names and
 sites, never secrets). The owner's actions are listed in `/features` with their inputs, and the keeper
 shows them as buttons: Status, Websites (a button per website, 8 a page) and Add website; a website's menu has its sign-ins
-(password or cookies), its accounts (each with Add cookies, Rename, Remove) and Remove website or Unblock. Test: `python3 tests/test_accounts.py`.
+(password or cookies), its accounts (each with Add cookies, Rename, Remove) and Remove website. When not to ask again (Deny, no answer) is the keeper's to decide: nothing is kept here. Test: `python3 tests/test_accounts.py`.
 
 ## Planned
 

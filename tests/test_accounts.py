@@ -13,6 +13,7 @@ with open(f"{D}/fakebrowse", "w") as f:
             "print(json.dumps({'url':r['url'],'status':200,'title':'t','text':'ok'+' as you'*bool(me),'links':[],'blocked':{},'got_site':r['site'],'got_login':bool(L),**({'logged_in':True} if L else {}),**sso}))\n")
 os.chmod(f"{D}/fakebrowse", 0o755)
 API = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bin", "galshan-api")
+calls_ = []
 class Ask(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def do_POST(self):
@@ -21,8 +22,9 @@ class Ask(BaseHTTPRequestHandler):
             offers.append((b, self.headers.get("Authorization"))); self.send_response(offer_codes.pop(0) if offer_codes else 200); self.end_headers(); self.wfile.write(b"{}"); return
         asked.append((b, self.headers.get("Authorization")))
         a = answers.pop(0) if answers else None
-        if a == 429: self.send_response(429); self.end_headers(); return
-        self.send_response(200); self.end_headers(); self.wfile.write(json.dumps({"choice": a}).encode())
+        calls_.append(self.headers.get("X-Call"))
+        if a == 429 or isinstance(a, dict) and "refused" in a: self.send_response(429); self.end_headers(); self.wfile.write(b"" if a == 429 else json.dumps(a).encode()); return
+        self.send_response(200); self.end_headers(); self.wfile.write(json.dumps(a if isinstance(a, dict) else {"choice": a}).encode())
 A = ThreadingHTTPServer(("127.0.0.1", 0), Ask); threading.Thread(target=A.serve_forever, daemon=True).start()
 with socket.socket() as k:
     k.bind(("127.0.0.1", 0))
@@ -41,7 +43,7 @@ def start(**more):
     sys.exit("galshan-api didn't start")
 P = start()
 def call(key, method, path, body=None):
-    r = urllib.request.Request(f"http://127.0.0.1:{PORT}" + path, None if body is None else json.dumps(body).encode(), method=method, headers={"Authorization": f"Bearer {key}"})
+    r = urllib.request.Request(f"http://127.0.0.1:{PORT}" + path, None if body is None else json.dumps(body).encode(), method=method, headers={"Authorization": f"Bearer {key}", "X-Call": "c7"})
     try:
         with urllib.request.urlopen(r, timeout=20) as x: return x.status, json.load(x)
     except urllib.error.HTTPError as e: return e.code, json.load(e)
@@ -58,8 +60,10 @@ try:
     check("assistant tools: browse with account, accounts; no owner actions", "account" in tools["browse"]["inputSchema"]["properties"] and "accounts" in tools and "websites-add" not in tools)
     check("assistant can't call owner actions", call("AST", "POST", "/websites/add", {"site": "x.example"})[0] == 404)
     answers[:] = [1]; o = browse("https://news.example/a"); check("new site asks (Just once) -> read", o.get("got_site") == "public" and "news.example" in asked[-1][0]["title"] and asked[-1][1] == "Bearer OWN")
-    answers[:] = [None]; o = browse("https://news.example/b"); check("asks again after Just once; no answer -> refused", "didn't allow" in o.get("error", ""))
-    n = len(asked); o = browse("https://news.example/c"); check("refused for a while without asking", len(asked) == n and "didn't allow" in o.get("error", ""))
+    answers[:] = [None]; o = browse("https://news.example/b"); check("asks again after Just once; no answer -> not read, and not called a no", "hasn't answered (not a no)" in o.get("error", "") and calls_[-1] == "c7" and (asked[-1][0]["deny"], asked[-1][0]["about"]) == (2, "news.example"))
+    for a, words in ((2, "tapped Deny. Don't"), ({"refused": "denied", "asked": "03:29"}, "tapped Deny at 03:29"), ({"refused": "unanswered", "asked": "03:29", "until": "03:42"}, "hasn't answered the question of 03:29 (not a no)"),
+                     ({"refused": "open"}, "busy asking"), ({"choice": None, "wrote": True}, "wrote instead"), (429, "busy asking")):
+        n = len(asked); answers[:] = [a]; o = browse("https://news.example/c"); check(f"{a}: said as it is; the keeper is asked each time", len(asked) == n + 1 and words in o.get("error", ""))
     answers[:] = [0]; o = browse("https://blog.example/"); check("Allow -> read and kept", o.get("got_site") == "public")
     n = len(asked); o = browse("https://blog.example/2"); check("allowed site: no question", len(asked) == n and o.get("status") == 200)
     answers[:] = [429]; o = browse("https://other.example/"); check("keeper busy -> busy", "busy" in o.get("error", ""))
@@ -79,16 +83,15 @@ try:
     check("the menu: Status, Websites, Add website; the rest only under a website", [k for k, x in fs.items() if "x-menu" not in x and k in ("status", "websites", "websites-add", "website", "accounts-remove")] == ["status", "websites", "websites-add"]
           and fs["accounts-password"]["input"]["properties"]["password"].get("x-secret") and list(fs["accounts-cookies"]["input"]["properties"]) == ["site", "cookies", "name"] and fs["accounts-cookies"]["input"]["required"] == ["site", "cookies"])
     _, w = call("OWN", "GET", "/websites"); acts = {a["title"]: a for a in w["next"]["actions"]}
-    check("websites: a button each, 🔑 its accounts, blocked last", list(acts)[-1] == "news.example ⛔" and acts["shop.example ✓ 🔑2"]["args"] == {"site": "shop.example"})
+    check("websites: a button each, 🔑 its accounts; a denied one isn't kept", not any("news.example" in x for x in acts) and acts["shop.example ✓ 🔑2"]["args"] == {"site": "shop.example"})
     _, w = call("OWN", "GET", "/website?site=shop.example"); acts = {a["title"]: a for a in w["next"]["actions"]}
     check("a website: sign in, its accounts, remove, back", list(acts) == ["Sign in with cookies", "🔑 t-one", "🔑 t-two", "Sign in with a password", "Remove website", "‹ Websites"]
           and acts["🔑 t-one"] == {"name": "account", "title": "🔑 t-one", "args": {"name": "t-one"}} and "t-one, t-two" in w["next"]["text"])
-    _, w = call("OWN", "GET", "/website?site=news.example"); check("a blocked website: Unblock", [a["title"] for a in w["next"]["actions"]] == ["Unblock", "‹ Websites"])
     _, w = call("OWN", "GET", "/account?name=t-one"); check("an account: its actions, its name given", [a["title"] for a in w["next"]["actions"]] == ["Add cookies", "Rename", "Remove", "‹ shop.example"]
           and all(a["args"] == {"name": "t-one"} for a in w["next"]["actions"][:3]) and "cookies of shop.example" in w["next"]["text"] and "SECRET" not in json.dumps(w))
     check("an unknown account refused", call("OWN", "GET", "/account?name=zz")[0] == 400)
     check("an unknown website refused", call("OWN", "GET", "/website?site=zz.example")[0] == 400)
-    check("remove / unblock an unknown website refused", call("OWN", "POST", "/websites/remove", {"site": "zz.example"})[0] == 400 == call("OWN", "POST", "/websites/unblock", {"site": "zz.example"})[0])
+    check("remove an unknown website refused", call("OWN", "POST", "/websites/remove", {"site": "zz.example"})[0] == 400)
     open(f"{D}/state/t-one-aaaaaaaaaaaa.json", "w").write("{}")
     st, o = call("OWN", "POST", "/accounts/rename", {"name": "t-one", "new": "t-two"}); check("rename to a taken name refused", st == 400)
     st, o = call("OWN", "POST", "/accounts/rename", {"name": "t-one", "new": "work"}); check("rename -> old session gone", st == 200 and not os.path.exists(f"{D}/state/t-one-aaaaaaaaaaaa.json"))
@@ -149,9 +152,9 @@ try:
     check("where-from: unknown account or website refused", call("OWN", "GET", "/accounts/more/how?name=zz")[0] == 400 == call("OWN", "GET", "/accounts/cookies/how?site=zz.example")[0])
     st, o = call("OWN", "POST", "/websites/add", {"site": "https://www.shop.example/x"}); check("add website (www and path folded)", st == 200 and "shop.example is allowed" in o["next"]["text"])
     st, o = call("OWN", "POST", "/websites/remove", {"site": "shop.example"}); check("remove website takes its accounts", "work" in o["next"]["text"] and "t-two" in o["next"]["text"])
-    _, w = call("OWN", "GET", "/websites"); w = w["next"]["text"]; acts = [x["title"] for x in call("OWN", "GET", "/websites")[1]["next"]["actions"]]; check("websites list", "3 websites" in w and acts == ["blog.example ✓", "sso.example ✓", "news.example ⛔"])
+    _, w = call("OWN", "GET", "/websites"); w = w["next"]["text"]; acts = [x["title"] for x in call("OWN", "GET", "/websites")[1]["next"]["actions"]]; check("websites list", "2 websites" in w and acts == ["blog.example ✓", "sso.example ✓"])
     check("accounts file owner-only", oct(os.stat(f"{D}/state/accounts.json").st_mode & 0o777) == "0o600")
-    st, o = call("OWN", "POST", "/websites/unblock", {"site": "news.example"}); answers[:] = [1]; o = browse("https://news.example/d"); check("unblocked site asks again", o.get("status") == 200)
+    answers[:] = [1]; o = browse("https://news.example/d"); check("a denied site: read once the owner allows it", o.get("status") == 200)
     open(f"{D}/state/stopped", "w").close(); n = len(asked); o = browse("https://stopped-new.example/")
     check("stopped: refused before asking the owner", "stopped" in o.get("error", "") and len(asked) == n)
     st, o = call("OWN", "POST", "/accounts/cookies", {"site": "blog.example", "name": "stp", "cookies": ".blog.example\tTRUE\t/\tTRUE\t0\tsid\tv"})

@@ -352,7 +352,7 @@ KEYCLOAK = re.compile(r"(https://[^/?#@]+/(?:[^?#]*/)?realms/[^/?#]+)/protocol/o
 HINT = 1800  # seconds after an account's page in which a new site's question names it
 offered = {}  # host -> when the owner was last offered to sign in there
 elsewhere = set()  # hosts seen signing in on another site: a password (only for the site's own login page) likely can't work there
-denied, last_read, accounts_lock, signin_at = {}, ["", 0], threading.Lock(), {}  # host -> until when the owner's Deny holds; the last account read; host -> where its sign-in lives
+last_read, accounts_lock, signin_at, now_ = ["", 0], threading.Lock(), {}, threading.local()  # the last account read; host -> where its sign-in lives; .call: the keeper's X-Call of this request
 
 
 def accounts():
@@ -398,18 +398,29 @@ def allow(h):
 
 
 def to_keeper(url, body):
-    req = urllib.request.Request(url, json.dumps(body).encode(), {"Authorization": f"Bearer {S['OWNER_KEY']}", "Content-Type": "application/json"})
+    req = urllib.request.Request(url, json.dumps(body).encode(), {"Authorization": f"Bearer {S['OWNER_KEY']}", "Content-Type": "application/json",
+                                                               **({"X-Call": now_.call} if getattr(now_, "call", None) else {})})
     with urllib.request.urlopen(req, timeout=150) as r:
         return json.load(r)
 
 
-def ask_keeper(title, options):
-    """The owner's answer through the keeper -> the index chosen, None (no answer), or why it couldn't ask."""
+def ask_keeper(title, options, **more):
+    """The owner's answer through the keeper, which alone decides when not to ask -> the index chosen, or why there is none."""
     try:
-        c = to_keeper(S["ASK"], {"title": title, "options": options}).get("choice")
-        return c if c is None or type(c) is int else "the keeper's answer wasn't a choice"
+        c = (a := to_keeper(S["ASK"], {"title": title, "options": options, **more})).get("choice")
+        if c is None:
+            return ("the owner wrote instead of tapping: read their message, then try again if it still fits" if a.get("wrote") else
+                    "the owner hasn't answered (not a no): tell them, and when they ask for it, try again at once: they get the buttons again")
+        return c if type(c) is int else "the keeper's answer wasn't a choice"
     except urllib.error.HTTPError as e:
-        return "busy asking the owner; try again in a minute" if e.code == 429 else "can't reach the keeper to ask the owner"
+        if e.code != 429:
+            return "can't reach the keeper to ask the owner"
+        try:
+            why = json.load(e)
+            return {"denied": f"the owner didn't allow this site: they tapped Deny at {why.get('asked')}. Don't retry by yourself; when they ask for it, try again: they get the buttons again",
+                    "unanswered": f"not asked now: the owner hasn't answered the question of {why.get('asked')} (not a no). When they ask for it, try again at once; by yourself not before {why.get('until')}"}[why["refused"]]
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return "busy asking the owner; try again in a minute"
     except (OSError, ValueError, AttributeError):
         return "can't reach the keeper to ask the owner"
 
@@ -456,10 +467,8 @@ def gate(req):
         return name, login_of(login)
     if host in a["sites"]:
         return "public", None
-    if denied.get(host, 0) > time.time():
-        return "the owner didn't allow this site"
     hint = f" (it just read {last_read[0]})" if time.time() - last_read[1] < HINT else ""  # the page read may be what makes it ask
-    choice = ask_keeper(f"Your assistant wants to read {host}{hint}", ["Allow this site", "Just once", "Deny"])
+    choice = ask_keeper(f"Your assistant wants to read {host}{hint}", ["Allow this site", "Just once", "Deny"], deny=2, about=host)
     if isinstance(choice, str):
         return choice
     if choice == 0:
@@ -467,9 +476,7 @@ def gate(req):
             allow(host)
         except (OSError, ValueError):
             return "can't save the website: the accounts file is broken"
-    elif choice != 1:  # Deny: an hour; no answer: 10 minutes, so an away owner isn't asked again and again
-        denied[host] = time.time() + (3600 if choice == 2 else 600)
-    return ("public", None) if choice in (0, 1) else "the owner didn't allow this site"
+    return ("public", None) if choice in (0, 1) else "the owner didn't allow this site: they tapped Deny. Don't retry by yourself; when they ask for it, try again: they get the buttons again"
 
 
 def login_of(v):
@@ -674,14 +681,7 @@ def add_site(r):
     if not (h := site_of(str(r.get("site") or ""))):
         return refused("site: an address like news.example.com")
     allow(h)
-    denied.pop(h, None)
     return said(f"{h} is allowed. To read it as you, sign in with a password or cookies.", [btn("/website", h, site=h)])
-
-
-def unblock(r):
-    if denied.pop(h := str(r.get("site") or ""), None) is None:
-        return refused(f"{h} isn't blocked")
-    return said(f"{h} asks you again.")
 
 
 def fname(path):
@@ -693,18 +693,14 @@ def btn(path, title, **args):
     return {"name": fname(path), "title": title, "args": args}
 
 
-def blocked_now():
-    return {h for h, t in list(denied.items()) if t > time.time()}
-
-
 def websites(r, per=8):
-    """One button per website, a page at a time: allowed ones first (🔑 its accounts), then the blocked ones."""
-    a, no, p = accounts(), blocked_now(), int(r["page"]) if str(r.get("page", "")).isdigit() else 0
+    """One button per website, a page at a time (🔑 its accounts)."""
+    a, p = accounts(), int(r["page"]) if str(r.get("page", "")).isdigit() else 0
     keys = lambda h: sum(h in v["hosts"] for v in a["logins"].values())
-    hosts = sorted(set(a["sites"]).union(*(v["hosts"] for v in a["logins"].values())) - no) + sorted(no)
+    hosts = sorted(set(a["sites"]).union(*(v["hosts"] for v in a["logins"].values())))
     pages = -(-len(hosts) // per)
     p = min(p, max(pages - 1, 0))  # an old More after removals: the last page
-    rows = [btn("/website", f"{h} {'⛔' if h in no else '✓'}" + (f" 🔑{k}" if (k := keys(h)) else ""), site=h) for h in hosts[p * per:(p + 1) * per]]
+    rows = [btn("/website", f"{h} ✓" + (f" 🔑{k}" if (k := keys(h)) else ""), site=h) for h in hosts[p * per:(p + 1) * per]]
     rows += [btn("/websites/more", "More ›", page=str(p + 1))] if len(hosts) > (p + 1) * per else []
     rows += [btn("/websites/more", "‹ Back", page=str(p - 1))] if p else []
     return said(f"{len(hosts)} websites{f', page {p + 1} of {pages}' if pages > 1 else ''}: tap one for its accounts." if hosts
@@ -713,15 +709,14 @@ def websites(r, per=8):
 
 def website(r):
     h, a = str(r.get("site") or ""), accounts()
-    mine, no = own_accounts(h), h in blocked_now()
-    if h not in a["sites"] and not (mine or no):
+    mine = own_accounts(h)
+    if h not in a["sites"] and not mine:
         return refused(f"no website {h}")
     pw = h not in elsewhere or any("password" in v for v in a["logins"].values() if v["hosts"][0] == h)  # one in use may need a new password
-    rows = [btn("/websites/unblock", "Unblock", site=h)] if no else [
+    rows = [
         btn("/accounts/cookies/how", "Sign in with cookies", site=h), *[btn("/account", f"🔑 {k}", name=k) for k in mine],
         *[btn("/accounts/password", "Sign in with a password", site=h)] * pw, btn("/websites/remove", "Remove website", site=h)]
-    return said(f"{h}: " + ("blocked for now." if no else "your assistant may read it. "
-                            + (f"Accounts: {', '.join(mine)}." if mine else "No accounts: sign in to read it as you.")),
+    return said(f"{h}: your assistant may read it. " + (f"Accounts: {', '.join(mine)}." if mine else "No accounts: sign in to read it as you."),
                 rows + [btn("/websites", "‹ Websites")])
 
 
@@ -1014,8 +1009,7 @@ def owner_actions():
                  ("POST", "/accounts/rename", "Rename account", "A new name for an account", {**account,
                   "new": text("Its new name (letters, digits or -, up to 20)")}, rename),
                  ("POST", "/accounts/remove", "Remove account", "Its password or cookies are deleted", account, remove),
-                 ("POST", "/websites/remove", "Remove website", "It asks you again; its accounts go too", site, remove_site),
-                 ("POST", "/websites/unblock", "Unblock", "A blocked website asks you again", site, unblock)]
+                 ("POST", "/websites/remove", "Remove website", "It asks you again; its accounts go too", site, remove_site)]
     return {p: (m, t, s, i, fn) for m, p, t, s, i, fn in acts}
 
 
@@ -1090,6 +1084,7 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     def do_POST(self):
+        now_.call = self.headers.get("X-Call")
         caller, sites = caller_of(self.headers.get("Authorization", ""))
         if not caller:
             return self.answer(401, {"error": "unknown key"})
