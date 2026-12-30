@@ -59,11 +59,12 @@ try:
     _, tl = call("AST", "POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}); tools = {t["name"]: t for t in tl["result"]["tools"]}
     check("assistant tools: browse with account, accounts; no owner actions", "account" in tools["browse"]["inputSchema"]["properties"] and "accounts" in tools and "websites-add" not in tools)
     check("assistant can't call owner actions", call("AST", "POST", "/websites/add", {"site": "x.example"})[0] == 404)
-    answers[:] = [1]; o = browse("https://news.example/a"); check("new site asks (Just once) -> read", o.get("got_site") == "public" and "news.example" in asked[-1][0]["title"] and asked[-1][1] == "Bearer OWN")
-    answers[:] = [None]; o = browse("https://news.example/b"); check("asks again after Just once; no answer -> not read, and not called a no", "hasn't answered (not a no)" in o.get("error", "") and calls_[-1] == "c7" and (asked[-1][0]["deny"], asked[-1][0]["about"]) == (2, "news.example"))
+    answers[:] = [1]; o = browse("https://news.example/a"); check("new site asks (For 10 minutes) -> read", o.get("got_site") == "public" and "news.example" in asked[-1][0]["title"] and asked[-1][1] == "Bearer OWN")
+    n = len(asked); o = browse("https://news.example/b"); check("within the 10 minutes: no question, and not kept as a website", o.get("status") == 200 and len(asked) == n and "news.example" not in json.dumps(call("OWN", "GET", "/websites")[1]))
+    answers[:] = [None]; o = browse("https://news3.example/b"); check("no answer -> not read, and not called a no", "hasn't answered (not a no)" in o.get("error", "") and calls_[-1] == "c7" and (asked[-1][0]["deny"], asked[-1][0]["about"]) == (2, "news3.example"))
     for a, words in ((2, "tapped Deny. Don't"), ({"refused": "denied", "asked": "03:29"}, "tapped Deny at 03:29"), ({"refused": "unanswered", "asked": "03:29", "until": "03:42"}, "hasn't answered the question of 03:29 (not a no)"),
                      ({"refused": "open"}, "busy asking"), ({"choice": None, "wrote": True}, "wrote instead"), (429, "busy asking")):
-        n = len(asked); answers[:] = [a]; o = browse("https://news.example/c"); check(f"{a}: said as it is; the keeper is asked each time", len(asked) == n + 1 and words in o.get("error", ""))
+        n = len(asked); answers[:] = [a]; o = browse("https://news3.example/c"); check(f"{a}: said as it is; the keeper is asked each time", len(asked) == n + 1 and words in o.get("error", ""))
     answers[:] = [0]; o = browse("https://blog.example/"); check("Allow -> read and kept", o.get("got_site") == "public")
     n = len(asked); o = browse("https://blog.example/2"); check("allowed site: no question", len(asked) == n and o.get("status") == 200)
     answers[:] = [429]; o = browse("https://other.example/"); check("keeper busy -> busy", "busy" in o.get("error", ""))
@@ -119,7 +120,7 @@ try:
         while len(offers) < n and time.time() < end: time.sleep(0.05)
         time.sleep(0.4); return len(offers) == n
     check("asking where the cookies are offers nothing", offered(0))
-    answers[:] = [1]; o = browse("https://oidc.example/"); check("a site read Just once: no sign-in offer", o.get("signin") and offered(0))
+    answers[:] = [1]; o = browse("https://oidc.example/"); check("a site allowed for 10 minutes: no sign-in offer", o.get("signin") and offered(0))
     offer_codes[:] = [429]; o = browse("https://sso.example/x"); check("a site with a sign-in read as a stranger: the page comes, Sign in is offered", o.get("status") == 200 and offered(1)
           and offers[0][1] == "Bearer OWN" and offers[0][0]["title"].startswith("sso.example has a sign-in") and offers[0][0]["action"] == {"name": "accounts-cookies-how", "title": "Sign in", "args": {"site": "sso.example"}})
     browse("https://sso.example/"); check("the keeper was busy: offered again at the next read", offered(2))
@@ -154,7 +155,7 @@ try:
     st, o = call("OWN", "POST", "/websites/remove", {"site": "shop.example"}); check("remove website takes its accounts", "work" in o["next"]["text"] and "t-two" in o["next"]["text"])
     _, w = call("OWN", "GET", "/websites"); w = w["next"]["text"]; acts = [x["title"] for x in call("OWN", "GET", "/websites")[1]["next"]["actions"]]; check("websites list", "2 websites" in w and acts == ["blog.example ✓", "sso.example ✓"])
     check("accounts file owner-only", oct(os.stat(f"{D}/state/accounts.json").st_mode & 0o777) == "0o600")
-    answers[:] = [1]; o = browse("https://news.example/d"); check("a denied site: read once the owner allows it", o.get("status") == 200)
+    answers[:] = [1]; o = browse("https://news3.example/d"); check("a denied site: read once the owner allows it", o.get("status") == 200)
     open(f"{D}/state/stopped", "w").close(); n = len(asked); o = browse("https://stopped-new.example/")
     check("stopped: refused before asking the owner", "stopped" in o.get("error", "") and len(asked) == n)
     st, o = call("OWN", "POST", "/accounts/cookies", {"site": "blog.example", "name": "stp", "cookies": ".blog.example\tTRUE\t/\tTRUE\t0\tsid\tv"})
@@ -183,6 +184,12 @@ try:
     acc = f"{D}/state/accounts.json"; good = open(acc).read(); open(acc, "w").write("{broken")
     st, o = call("OWN", "POST", "/websites/add", {"site": "z.example"}); check("broken accounts file: error, not overwritten", st == 500 and open(acc).read() == "{broken")
     open(acc, "w").write(good)
+    answers[:] = [1]; browse("https://gone.example/"); call("OWN", "POST", "/websites/add", {"site": "gone.example"}); call("OWN", "POST", "/websites/remove", {"site": "gone.example"})
+    n = len(asked); browse("https://gone.example/"); check("Remove website ends its 10 minutes too", len(asked) == n + 1)
+    P.terminate(); P.wait(); src = open(API).read(); assert src.count("time.time() + 600") == 1
+    API = f"{D}/galshan-api"; open(API, "w").write(src.replace("time.time() + 600", "time.time() + 2")); P = start()  # 10 minutes in 2 seconds
+    answers[:] = [1]; browse("https://short.example/"); n = len(asked); o = browse("https://short.example/"); time.sleep(2.2); o2 = browse("https://short.example/")
+    check("after the 10 minutes it asks again", o.get("status") == 200 and len(asked) == n + 1 and "hasn't answered" in o2.get("error", ""))
     P.terminate(); P.wait(); P = start(ASK="")
     o = browse("https://brand-new.example/"); check("no keeper address: says it can't ask", "can't reach the keeper" in o.get("error", ""))
 finally:

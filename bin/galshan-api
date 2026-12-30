@@ -350,6 +350,7 @@ EMBEDDED = re.compile(r"(?i)(?:https?:[/\\]*|(?<==)//)([^\s/\\?&#\"'<>]+)")  # a
 TRACKERS = ("_ga", "_gid", "_gat", "_gcl", "_fbp", "_fbc", "_hj", "_clck", "_clsk", "_uet", "_tt", "__utm", "_pk_", "_scid", "_rdt", "crisp-client")
 KEYCLOAK = re.compile(r"(https://[^/?#@]+/(?:[^?#]*/)?realms/[^/?#]+)/protocol/openid-connect/")  # a Keycloak login service
 HINT = 1800  # seconds after an account's page in which a new site's question names it
+brief = {}  # host -> until when the owner's "For 10 minutes" holds (forgotten on restart)
 offered = {}  # host -> when the owner was last offered to sign in there
 elsewhere = set()  # hosts seen signing in on another site: a password (only for the site's own login page) likely can't work there
 last_read, accounts_lock, signin_at, now_ = ["", 0], threading.Lock(), {}, threading.local()  # the last account read; host -> where its sign-in lives; .call: the keeper's X-Call of this request
@@ -444,6 +445,7 @@ def gate(req):
     only -> why not, or (the browser site: "public" or the account; the login)."""
     url, name, a = str(req.get("url") or ""), str(req.get("account") or ""), accounts()
     host, L, unq = host_of(url), a["logins"], urllib.parse.unquote
+    sites = {*a["sites"], *(h for h, t in list(brief.items()) if t > time.time())}
     if not re.fullmatch(r"[a-z0-9._:-]+", host) or "\\" in url:  # a browser may read such an address as another site
         return "give a full http(s) address"
     if "login" in req:  # only the owner adds a login, never the assistant
@@ -452,7 +454,7 @@ def gate(req):
     while (d := unq(s)) != s:  # decoded until it stays the same
         s = d
     inner = {host_of("https://" + h) for h in EMBEDDED.findall(s)} - {host, ""}
-    if new := sorted(h for h in inner if h not in a["sites"] and not any(on_site(h, x) for x in L.values())):
+    if new := sorted(h for h in inner if h not in sites and not any(on_site(h, x) for x in L.values())):
         return f"the address carries an address on {new[0]}: open that one directly (a new site asks the owner)"  # else a redirect could carry data there
     fit = sorted(k for k, x in L.items() if on_site(host, x))
     if not name and len(fit) > 1:
@@ -465,10 +467,10 @@ def gate(req):
             return f"the {name} account is only for {', '.join(login['hosts'])}"
         last_read[:] = [name, time.time()]
         return name, login_of(login)
-    if host in a["sites"]:
+    if host in sites:
         return "public", None
     hint = f" (it just read {last_read[0]})" if time.time() - last_read[1] < HINT else ""  # the page read may be what makes it ask
-    choice = ask_keeper(f"Your assistant wants to read {host}{hint}", ["Allow this site", "Just once", "Deny"], deny=2, about=host)
+    choice = ask_keeper(f"Your assistant wants to read {host}{hint}", ["Allow this site", "For 10 minutes", "Deny"], deny=2, about=host)
     if isinstance(choice, str):
         return choice
     if choice == 0:
@@ -476,6 +478,8 @@ def gate(req):
             allow(host)
         except (OSError, ValueError):
             return "can't save the website: the accounts file is broken"
+    if choice == 1:
+        brief[host] = time.time() + 600
     return ("public", None) if choice in (0, 1) else "the owner didn't allow this site: they tapped Deny. Don't retry by yourself; when they ask for it, try again: they get the buttons again"
 
 
@@ -674,6 +678,7 @@ def remove_site(r):
         return gone
     for k in (gone := change(go)):
         forget_session(k)
+    brief.pop(h, None)
     return said(f"{h} isn't allowed any more: it asks you again." + (f" Its accounts are gone too: {', '.join(gone)}." if gone else ""))
 
 
@@ -921,7 +926,7 @@ def features(sites):
                    {"site": {"type": "string", "enum": browse_sites, "description": "Which browser user; default public"}}),
                 "json": {"type": "boolean", "description": "Also return the JSON data the page loaded"}},
                 "required": ["url"]},
-            **({"asks_owner": "A website the owner hasn't allowed yet asks the owner first; no answer in 2 minutes means no."} if "logins" in sites else {}),
+            **({"asks_owner": "A website the owner hasn't allowed yet asks the owner first; no answer in 2 minutes: not read, but not a no."} if "logins" in sites else {}),
             "returns": "url, status, title, text (text_cut if longer), links, blocked; json with json: true.",
             "limits": f"Up to {S['MAX_BROWSERS']} pages at a time; 100 s a page."})
     if "logins" in sites:
