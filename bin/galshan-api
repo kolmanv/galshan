@@ -90,7 +90,7 @@ lock = threading.Lock()
 def caller_of(header):
     key = header[7:].strip() if header.startswith("Bearer ") else ""
     if key and S["CALLER_KEY"] and hmac.compare_digest(key, S["CALLER_KEY"]):  # one caller, public pages (a container)
-        return "assistant", {"public", "logins", "shorten"}
+        return "assistant", {"public", "logins"}  # short links: tachles' own service (catalog/shortlinks)
     if key and S["OWNER_KEY"] and hmac.compare_digest(key, S["OWNER_KEY"]):  # the owner's actions (OWNER), e.g. from a menu
         return "owner", {"owner"}
     if not key or not os.path.exists(S["CALLERS"]):
